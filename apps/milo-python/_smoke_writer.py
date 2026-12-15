@@ -7,7 +7,13 @@ Requires:
     - a working chat endpoint (Groq by default - GROQ_API_KEY in .env)
     - embed llama-server on 127.0.0.1:8081 (nomic-embed-text)
 
+Offline:
+    _smoke_writer.py --offline runs only the save_memory tool block below, which
+    needs neither: memory paths go to a temp dir and memory.embed is faked.
+
 Covers:
+    - the save_memory tool stores on the first call (no confirm gate), also when
+      a stale confirmed=false is sent, and stores nothing when it's empty
     - two real LLM summaries (high-value and small talk), both of which must now
       land HOT, since every new memory is floored to memory.NEW_MEMORY_FLOOR
     - the floor arithmetic itself, with fixed scores and no LLM involved
@@ -17,7 +23,10 @@ Every row it writes is deleted again, so it leaves Milo's real store untouched.
 """
 from __future__ import annotations
 
+import hashlib
 import sys
+import tempfile
+from pathlib import Path
 
 import memory
 import memory_writer
@@ -44,6 +53,66 @@ def _hot_ids(n: int = 50) -> list[str]:
 
 def _in_cold(mem_id: str) -> bool:
     return bool(memory.get_cold_collection().get(ids=[mem_id])["ids"])
+
+
+def _fake_embed(text: str) -> list[float]:
+    """Deterministic bag-of-words hash vector, so no embed server is needed."""
+    vec = [0.0] * 64
+    for word in text.lower().split():
+        vec[int(hashlib.md5(word.encode()).hexdigest(), 16) % 64] += 1.0
+    return vec
+
+
+def _check_save_memory_tool() -> None:
+    """save_memory saves on the first call: no confirm gate (#16).
+
+    Offline: memory paths point at a temp dir and memory.embed is faked, then
+    both are put back so the live cases below still use the real store.
+    """
+    print("\n[smoke] -- save_memory tool (no LLM, temp dir) --")
+    import tools
+
+    saved = (memory.SQLITE_PATH, memory.CHROMA_DIR, memory._SCHEMA_READY,
+             memory._client, memory.embed)
+    tmp = Path(tempfile.mkdtemp(prefix="smokew-save-"))
+    memory.SQLITE_PATH = tmp / "memory.db"
+    memory.CHROMA_DIR = tmp / "chroma"
+    memory._SCHEMA_READY = False
+    memory._client = None
+    memory.embed = _fake_embed
+    try:
+        def learned() -> list[str]:
+            return [l for r in memory.fetch_hot_top(200) for l in r["learnings"]]
+
+        # The failing-test-first case: no `confirmed` at all.
+        out = tools.dispatch("save_memory", {"learnings": ["My friend prefers tea"]})
+        print(f"[smoke] no confirmed -> {out!r}")
+        assert out.startswith("Saved"), f"save_memory without confirmed should save, got {out!r}"
+        assert "My friend prefers tea" in learned(), "memory not in the hot store"
+
+        # A model still sending the old flag as false is not gated either.
+        out = tools.dispatch("save_memory", {"learnings": ["My friend hates cilantro"],
+                                             "confirmed": False})
+        print(f"[smoke] confirmed=false -> {out!r}")
+        assert out.startswith("Saved"), f"confirmed=false should still save, got {out!r}"
+        assert "My friend hates cilantro" in learned(), "confirmed=false memory not stored"
+
+        # Nothing to save still stores nothing.
+        before = len(memory.fetch_hot_top(200))
+        out = tools.dispatch("save_memory", {"learnings": [], "instructions": []})
+        print(f"[smoke] empty -> {out!r}")
+        assert out.startswith("Nothing worth saving"), f"empty save should refuse, got {out!r}"
+        assert len(memory.fetch_hot_top(200)) == before, "empty save stored a row"
+
+        # The parameter is gone from the schema.
+        fn = next(t["function"] for t in tools.TOOLS_SCHEMA
+                  if t["function"]["name"] == "save_memory")
+        assert "confirmed" not in fn["parameters"]["properties"], "confirmed still in schema"
+        assert "confirmed" not in fn["parameters"].get("required", []), "confirmed still required"
+        print("[smoke] save_memory: no gate, stores on first call")
+    finally:
+        (memory.SQLITE_PATH, memory.CHROMA_DIR, memory._SCHEMA_READY,
+         memory._client, memory.embed) = saved
 
 
 def _run_case(label: str, history: list[dict[str, str]]) -> str:
@@ -159,6 +228,11 @@ def _check_recency_tiebreak() -> None:
 
 
 def main() -> int:
+    _check_save_memory_tool()
+    if "--offline" in sys.argv[1:]:
+        print("\n[ok] writer smoke passed (offline block only)")
+        return 0
+
     high_id = _run_case("HIGH (birthday + address)", HIGH_HISTORY)
     low_id = _run_case("LOW (small talk)", LOW_HISTORY)
 

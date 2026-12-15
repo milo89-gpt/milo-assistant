@@ -1,7 +1,8 @@
 """Milo memory store: SQLite hot tier + Chroma cold tier with llama-server embeddings.
 
 Phase 1 scaffolding only — no loop integration yet. Provides:
-- embed(text)           : nomic-embed-text via a llama-server on EMBED_URL
+- embed(text, kind)     : nomic-embed-text via a llama-server on EMBED_URL, with the
+                         task prefix the store's embed_version calls for
 - get_hot_collection()  : Chroma collection mirroring SQLite (for embed-free demotion later)
 - get_cold_collection() : Chroma collection for RAG recall
 - store_hot / store_cold / fetch_hot_top / delete_* : Phase 1 primitives
@@ -50,14 +51,43 @@ DECAY_PER_DAY = 0.05
 # Phase 4: score bump applied to a cold entry every time RAG recalls it.
 RECALL_BUMP = 0.05
 
+# How stored text and queries are turned into vectors. A store's form is
+# stamped in meta.embed_version, and both sides of a search must use the same
+# form, so a store is only ever all one form:
+#   1 - raw text (every store before the prefix fix; also the default when
+#       there's no stamp and the store already holds vectors)
+#   2 - nomic-embed-text v1.5's task prefixes: "search_document: " on stored
+#       text, "search_query: " on what's searched for. Without them a question
+#       barely matches the statement that answers it.
+# A store moves from 1 to 2 only through _reindex_embeddings.py, which rewrites
+# every vector and sets the stamp last. A store with no vectors at all has
+# nothing in the old form, so it starts at EMBED_VERSION.
+EMBED_VERSION = 2
+_EMBED_PREFIXES = {
+    2: {"document": "search_document: ", "query": "search_query: "},
+}
+
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def embed(text: str) -> list[float]:
-    """Return a single embedding vector for `text` via llama-server /v1/embeddings."""
+def embed(text: str, kind: str = "document") -> list[float]:
+    """One embedding vector for `text` via llama-server /v1/embeddings.
+
+    `kind` is "document" for text being stored and "query" for text being
+    searched for. Whether that adds a prefix depends on the store's stamp
+    (see EMBED_VERSION), so callers never add one themselves."""
+    return embed_as(text, kind, embed_version())
+
+
+def embed_as(text: str, kind: str, version: int) -> list[float]:
+    """embed() in a given form. Only the re-index script needs to pick the
+    version itself (it writes the new form before the stamp says so)."""
+    if kind not in ("document", "query"):
+        raise ValueError(f"embed kind must be 'document' or 'query', not {kind!r}")
+    prefix = _EMBED_PREFIXES.get(version, {}).get(kind, "")
     r = requests.post(
         EMBED_URL,
-        json={"input": text},
+        json={"input": prefix + text},
         timeout=30,
     )
     r.raise_for_status()
@@ -69,7 +99,10 @@ def embed(text: str) -> list[float]:
 
 
 class LlamaEmbed(EmbeddingFunction):
-    """Chroma EmbeddingFunction adapter that routes through llama-server."""
+    """Chroma EmbeddingFunction adapter that routes through llama-server.
+
+    Chroma only calls it for text being stored (add/upsert without vectors),
+    so it embeds as a document. Searches pass their own query vector."""
 
     def __call__(self, input: Documents) -> Embeddings:
         return [embed(t) for t in input]
@@ -121,6 +154,9 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 """
 
+# meta.embed_version: which embedding form the store's vectors are in.
+_EMBED_VERSION_KEY = "embed_version"
+
 
 _SCHEMA_READY = False
 
@@ -163,6 +199,33 @@ def _get_db() -> Iterator[sqlite3.Connection]:
             yield conn
     finally:
         conn.close()
+
+
+def embed_version() -> int:
+    """The embedding form this store's vectors are in (see EMBED_VERSION).
+
+    No stamp: 1 if either collection holds vectors (they predate the stamp,
+    so they are raw text), else stamp EMBED_VERSION now, since an empty store
+    can't be mixed. Read every call (one small SQLite read) so a re-index or a
+    test redirect is seen at once."""
+    with _get_db() as conn:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?",
+                           (_EMBED_VERSION_KEY,)).fetchone()
+    if row is not None:
+        try:
+            return int(row["value"])
+        except ValueError:
+            return 1
+    if get_hot_collection().count() or get_cold_collection().count():
+        return 1
+    set_embed_version(EMBED_VERSION)
+    return EMBED_VERSION
+
+
+def set_embed_version(version: int) -> None:
+    with _get_db() as conn:
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                     (_EMBED_VERSION_KEY, str(int(version))))
 
 
 def _now_iso() -> str:
@@ -392,8 +455,10 @@ def _query(col, text: str, n: int) -> list[dict[str, Any]]:
     count = col.count()
     if not count:
         return []
+    # The query vector is made here, not by Chroma: Chroma's query_texts would
+    # embed through LlamaEmbed, i.e. as a document.
     res = col.query(
-        query_texts=[text],
+        query_embeddings=[embed(text, kind="query")],
         n_results=min(n, count),
         include=["documents", "metadatas", "distances"],
     )
