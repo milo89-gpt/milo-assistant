@@ -17,7 +17,13 @@ plan before acting) hangs off it without a schema change:
   what was done. ``position`` orders the list; it is a REAL so a task can go in
   front of the others without renumbering.
 - ``steps``: a task's ordered steps, ``n`` from 1. ``done`` marks a ticked one.
-- ``meta``: small key/value state (the JSON migration flag).
+- ``meta``: small key/value state: the JSON migration flag, and ``set_task_id``,
+  the task ``set_task`` last made current (the one a later ``set_task`` rewords).
+
+Closing a task with ``close`` needs a one-line result, and a task with unticked
+steps can't be closed without saying why. ``finish`` is the quiet close for code
+paths (a task code seeded and then saw finished). Done tasks older than
+``KEEP_DONE_DAYS`` are pruned at startup, so the record of recent work stays small.
 
 Short-lived connection per call, same as ``contacts._get_db``: ``tools.dispatch``
 runs each tool call on its own thread.
@@ -45,6 +51,12 @@ DB_PATH = Path(os.environ.get("MILO_TASKS_DB")
                or (Path(__file__).resolve().parents[2] / "data" / "tasks.db")).expanduser()
 
 STATUSES = ("open", "working", "blocked", "done")
+KEEP_DONE_DAYS = 30      # finished tasks kept this long, for "what did I get done"
+
+
+class TaskError(RuntimeError):
+    """A close the rules refuse: no result, or unticked steps with no reason.
+    The message is meant to be read by the model, so it says what to do."""
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -142,8 +154,12 @@ def _init_schema() -> None:
     conn = sqlite3.connect(key)
     try:
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")    # the prune below takes a task's steps with it
         conn.executescript(_SCHEMA)
         moved = _migrate_json(conn)
+        cutoff = datetime.now(timezone.utc).timestamp() - KEEP_DONE_DAYS * 86400
+        cutoff_iso = datetime.fromtimestamp(cutoff, timezone.utc).isoformat(timespec="seconds")
+        conn.execute("DELETE FROM tasks WHERE status = 'done' AND closed_at < ?", (cutoff_iso,))
         conn.commit()
     finally:
         conn.close()
@@ -201,6 +217,30 @@ def get(task_id: int) -> dict[str, Any] | None:
         return _row(conn, r) if r else None
 
 
+def recent_done(days: int = 7) -> list[dict[str, Any]]:
+    """Tasks finished in the last `days`, newest first, with their results."""
+    since = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - days * 86400,
+                                   timezone.utc).isoformat(timespec="seconds")
+    with _get_db() as conn:
+        rows = conn.execute("SELECT * FROM tasks WHERE status = 'done' AND closed_at >= ? "
+                            "ORDER BY closed_at DESC, id DESC", (since,)).fetchall()
+        return [_row(conn, r) for r in rows]
+
+
+def get_meta(key: str) -> str | None:
+    with _get_db() as conn:
+        r = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return r["value"] if r else None
+
+
+def set_meta(key: str, value: str | None) -> None:
+    with _get_db() as conn:
+        if value is None:
+            conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+        else:
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
+
+
 def count() -> int:
     with _get_db() as conn:
         return conn.execute("SELECT COUNT(*) FROM tasks WHERE status <> 'done'").fetchone()[0]
@@ -226,6 +266,61 @@ def add(texts: Sequence[str], origin: str = "friend") -> list[int]:
     return ids
 
 
+def create(text: str, origin: str = "friend", done_when: str = "", front: bool = False,
+           status: str = "open") -> int:
+    """One new task, at the end of the list or, with `front`, ahead of every other."""
+    with _get_db() as conn:
+        agg = "MIN(position), 1) - 1" if front else "MAX(position), 0) + 1"
+        pos = conn.execute(f"SELECT COALESCE({agg} FROM tasks").fetchone()[0]
+        cur = conn.execute(
+            "INSERT INTO tasks (text, done_when, status, origin, position, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)", (text, done_when, status, origin, pos, _now_iso()))
+        return cur.lastrowid
+
+
+def update(task_id: int, **fields: Any) -> None:
+    """Change text, done_when, status or origin on one task."""
+    allowed = {"text", "done_when", "status", "origin"}
+    sets = {k: v for k, v in fields.items() if k in allowed and v is not None}
+    if not sets:
+        return
+    with _get_db() as conn:
+        conn.execute(f"UPDATE tasks SET {', '.join(f'{k} = ?' for k in sets)} WHERE id = ?",
+                     (*sets.values(), task_id))
+
+
+def to_front(task_id: int) -> None:
+    with _get_db() as conn:
+        pos = conn.execute("SELECT COALESCE(MIN(position), 1) - 1 FROM tasks").fetchone()[0]
+        conn.execute("UPDATE tasks SET position = ? WHERE id = ?", (pos, task_id))
+
+
+def close(task_id: int, result: str, why: str = "") -> dict[str, Any]:
+    """Finish a task the way Milo finishes one: with a one-line result, and a
+    reason when steps are left unticked. Raises TaskError otherwise. Returns
+    the closed task."""
+    result = " ".join((result or "").split())
+    why = " ".join((why or "").split())
+    with _get_db() as conn:
+        r = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if r is None or r["status"] == "done":
+            raise TaskError("That task isn't open any more.")
+        t = _row(conn, r)
+        if not result:
+            raise TaskError(f"To finish '{t['text']}', say what came of it in one line "
+                            "(the result).")
+        left = [s["text"] for s in t["steps"] if not s["done"]]
+        if left and not why:
+            raise TaskError(f"'{t['text']}' has {len(left)} step{'s' if len(left) != 1 else ''} "
+                            f"not ticked ({'; '.join(left[:3])}). Say why it's done anyway (why).")
+        if left:
+            result = f"{result} (left {len(left)} step{'s' if len(left) != 1 else ''}: {why})"
+        conn.execute("UPDATE tasks SET status = 'done', result = ?, closed_at = ? WHERE id = ?",
+                     (result, _now_iso(), task_id))
+        t.update(status="done", result=result)
+        return t
+
+
 def finish(task_ids: Sequence[int], result: str = "") -> int:
     """Mark tasks done. The rows stay. Returns how many were open."""
     with _get_db() as conn:
@@ -236,12 +331,14 @@ def finish(task_ids: Sequence[int], result: str = "") -> int:
         return cur.rowcount
 
 
-def strike(task_id: int, max_fails: int) -> bool:
-    """One more failure against a task. Returns True if that blocked it."""
+def strike(task_id: int, max_fails: int, reason: str = "") -> bool:
+    """One more failure against a task. Returns True if that blocked it; the
+    blocking strike stores `reason` (what failed) on the task."""
     with _get_db() as conn:
         conn.execute("UPDATE tasks SET fails = fails + 1 WHERE id = ?", (task_id,))
-        conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ? AND fails >= ?",
-                     (task_id, max_fails))
+        conn.execute("UPDATE tasks SET status = 'blocked', blocked_reason = ? "
+                     "WHERE id = ? AND fails >= ? AND status <> 'done'",
+                     (reason or "no progress", task_id, max_fails))
         r = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return bool(r) and r["status"] == "blocked"
 
@@ -252,12 +349,25 @@ def unblock(task_id: int) -> None:
                      "WHERE id = ? AND status = 'blocked'", (task_id,))
 
 
+def add_steps(task_id: int, texts: Sequence[str]) -> None:
+    """Planned steps, unticked, after any the task already has."""
+    with _get_db() as conn:
+        n = conn.execute("SELECT COALESCE(MAX(n), 0) FROM steps WHERE task_id = ?",
+                         (task_id,)).fetchone()[0]
+        conn.executemany("INSERT INTO steps (task_id, n, text, done) VALUES (?, ?, ?, 0)",
+                         [(task_id, n + i, t) for i, t in enumerate(texts, 1)])
+
+
 def add_done_step(task_id: int, text: str, cap: int) -> list[str]:
     """Record a finished step (once), keep the newest `cap`, and return the
-    task's finished steps in order."""
+    task's finished steps in order. A planned step with the same text is
+    ticked rather than added again."""
     with _get_db() as conn:
-        if not conn.execute("SELECT 1 FROM steps WHERE task_id = ? AND text = ? AND done = 1",
-                            (task_id, text)).fetchone():
+        ticked = conn.execute("UPDATE steps SET done = 1 WHERE task_id = ? AND text = ? "
+                              "AND done = 0", (task_id, text)).rowcount
+        if not ticked and not conn.execute(
+                "SELECT 1 FROM steps WHERE task_id = ? AND text = ? AND done = 1",
+                (task_id, text)).fetchone():
             n = conn.execute("SELECT COALESCE(MAX(n), 0) + 1 FROM steps WHERE task_id = ?",
                              (task_id,)).fetchone()[0]
             conn.execute("INSERT INTO steps (task_id, n, text, done) VALUES (?, ?, ?, 1)",

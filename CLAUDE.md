@@ -528,52 +528,67 @@ buffer that fails to render is silently skipped at play time.
 
 Tool calls/results used to vanish after each turn, and a turn that hit
 `MAX_TOOL_CALLS` with no text recorded nothing, so Milo lost the thread mid-job.
-Memory can't help: it's written at sleep and read at startup. Two session-scoped fixes:
+Memory can't help: it's written at sleep and read at startup. The fixes:
 
 - **Trail**: each assistant `_history` entry carries a separate `trail` key
   (`name(args) -> result[:80]`, capped at `TRAIL_MAX_CHARS`). `_recent_history_messages`
   folds it into the text the LLM sees as `(What I did: ...)`; `memory_writer` only reads
   `role`/`content`, so summaries stay clean. A tool-only turn is still recorded.
-- **Task**: `set_task(task)` (state in `tools._task`, ungated) puts `Working on: ...`
-  after the clock line in `_system_message()`. Code seeds it from the transcript when a
+- **One task list** (`tasks.py`, `data/tasks.db`, rewritten 2026-12 for #1): every
+  task lives in one SQLite list and **survives sleep and restarts**, with its steps.
+  A task record has the text, an optional done condition (`done_when`), ordered
+  `steps` (ticked or not), `origin` (`friend`, `email from <name>`, or `milo` for one
+  he sets during a resume turn), status (`open`, `working`, `blocked`, `done`), the
+  result, and the reason when blocked. The **current task** is the first one in the
+  list that isn't blocked. The prompt shows `My task list: ...` (numbered as the tools
+  take them, the current one as `(current)`, and left out when the list is only the
+  current task), then `Working on: ...`, then `Done when: ...` and `Done so far: ...`
+  (`tools.tasks_line()` / `get_task()` / `progress_line()`), after the clock line.
+  Done tasks stay in the store for `tasks.KEEP_DONE_DAYS` (30), then are pruned at
+  startup; `tasks.recent_done()` lists them with their results.
+- **Task**: `set_task(task, done_when?)` (ungated) puts its task **in front** of the
+  list, so whatever was current waits behind it instead of being lost (no more
+  refusal while a list task is current, and `add_task` no longer drops it). The task
+  `set_task` made last (`meta.set_task_id`) is **reworded in place**, steps kept, when
+  he sets it again in new words; a text already in the list is brought to the front
+  rather than copied. Code seeds a task from the transcript when a
   turn **runs out of steps** after `TASK_SEED_MIN_CALLS` (2) calls with none set (he
   doesn't reliably call it), so the job carries into another round; a `set_task` in the
   same turn blocks the seed so clearing sticks. A seeded task (`loop._seeded_task`) is
-  cleared when a turn ends with text and steps to spare, because he never knew it was
+  closed by code when a turn ends with text and steps to spare, because he never knew it was
   set and his "done" wouldn't clear it. It used to be seeded at the 2nd call of any turn,
   so "read X and email it to me" left a task behind and the resume path sent the email
-  twice. Cleared in `_on_sleep_or_exit`. `CONTINUE_NUDGE` has him check first whether the
+  twice. `CONTINUE_NUDGE` has him check first whether the
   task is already finished and, if so, only clear it.
-- **Task list** (`add_task` / `clear_tasks` / `unblock_task`, state in `tools._tasks`,
-  saved to `data/tasks.db` by `tasks.py`, kept across sleep and restarts): tasks run in the order
-  added. When `set_task` hasn't set one, the first **unblocked** list item is the
-  task, so rounds and resume pick it up on their own. **Finishing one means
-  naming it**: `clear_tasks` takes required `numbers`, and an empty or
-  out-of-range call clears nothing. `set_task` never touches the list: while a
-  list task is current it refuses, whether to add or to clear, and points at
-  `clear_tasks [n]`. He **can't block a task**:
-  when the resume loop gives up on the same task (a resume with no progress, or
-  `MAX_RESUMES` reached, not a Space interrupt), `_resume_task` calls
-  `tools.fail_task`. **A strike doesn't end the loop**: resuming starts over, so
-  a listed task never lets him sleep on silence. The `TASK_MAX_FAILS`th (3)
-  strike blocks it and he moves on to the next, or sleeps if none is left. A
-  blocked task is skipped until `unblock_task`, which also resets its strikes.
-  **Nothing may shadow a list task**, or `set_task("")` would clear the shadow
-  and leave the list standing (the observed bug): the `set_task` tool refuses
-  while a list task is current, and `add_task` drops a `set_task` task.
-  The mail turn is the one exception: `tools.pause_list` hides the list for it.
-  The list is shown in the prompt after the clock line (`tools.tasks_line()`,
-  numbered as the tools take them). Sleep and mail use `tools.drop_task()`,
-  which clears only the `set_task` task.
+- **Finishing needs a result**: `set_task("", result)` closes the current task and
+  `clear_tasks(numbers, result)` closes tasks by number. With no result, nothing is
+  closed and the reply tells him to say what came of it. A task with unticked steps
+  can't be closed without a reason (`why`, which goes into the result). The result is
+  what he tells his friend; it isn't written to memory on its own (the sleep summary
+  carries it, as before). Code paths (`tools.set_task_text("")`) close quietly.
+- **Task list** (`add_task(tasks, done_when?)` / `clear_tasks` / `unblock_task`): tasks
+  run in the order added. **Finishing one by number means naming it**: `clear_tasks`
+  takes required `numbers`, and an empty or out-of-range call clears nothing. He
+  **can't block a task**: when the resume loop gives up on the same task (a resume
+  with no progress, or `MAX_RESUMES` reached, not a Space interrupt), `_resume_task`
+  calls `tools.fail_task`. **A strike doesn't end the loop**: resuming starts over, so
+  a task never lets him sleep on silence. The `TASK_MAX_FAILS`th (3) strike blocks it
+  and stores what failed (`tools._last_error`, the last tool failure since progress was
+  noted, or `no progress`); he moves on to the next, or sleeps if none is left. A
+  blocked task is skipped until `unblock_task`, which says why it was blocked and
+  resets its strikes.
+- **Mail turn parks the list**: `tools.park_tasks(origin)` hides every task that was
+  there when the mail arrived (nothing is dropped) and makes new tasks the sender's.
+  `tools.unpark_tasks` ends it: an unfinished email task is in front, so it stays
+  current and resumes; once it's closed, the friend's task is current again.
 - **Progress notes** (`note_progress(step)`, ungated): he records each finished
   step of the current task, and `tools.progress_line()` shows them after
   `Working on:` as `Done so far: ...`. This fixes repeated work on resume: the trail
   is trimmed, and "don't redo steps" in the nudges did nothing without a record.
-  A list task keeps its steps in its own entry (ticked rows in the `steps` table,
-  kept when `clear_tasks` marks the task done). A `set_task` task keeps them in `tools._set_notes` by
-  its text: cleared with the task, kept through the mail turn's drop and restore,
-  and forgotten on sleep (`drop_task(forget=True)`). Capped at `MAX_NOTES` (25),
-  newest kept, and a repeated step is stored once.
+  They are ticked rows in the task's `steps` (a planned step with the same text is
+  ticked rather than added), so they survive sleep and restarts and stay with the
+  task when it's done. Capped at `MAX_NOTES` (25), newest kept, and a repeated step
+  is stored once.
 - **Rounds** (task batching): while a task is set, a turn that runs out of steps
   keeps going instead of stopping, up to `TASK_BATCHES` (10) rounds of
   `MAX_TOOL_CALLS` steps, so 50 steps in one spoken turn. `MAX_TOOL_CALLS` itself was
@@ -612,7 +627,7 @@ Memory can't help: it's written at sleep and read at startup. Two session-scoped
     resume turn that got nothing done (no tool ran, or every call failed:
     `_turn_calls` / `_turn_failed`), or after any turn cut off with Space
     (`_turn_interrupted`, else Space couldn't stop him). Then silence means the
-    normal sleep timer, and sleep clears the task. `_friend_turn` resets the
+    normal sleep timer; the task stays for the next wake. `_friend_turn` resets the
     count and the block; so does `_on_sleep_or_exit`.
   - **History stays one pair per friend turn.** A resume turn's nudge goes to the
     model but never into `_history`; `_append_assistant` folds the resume turn's

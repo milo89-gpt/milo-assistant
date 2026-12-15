@@ -6,6 +6,8 @@ tasks.json next to it) is never read or written. No network, no LLM.
 from __future__ import annotations
 
 import json
+import sqlite3
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -101,6 +103,97 @@ for s in "bcd":
 check("steps: once each, newest kept", steps == ["b", "c", "d"], steps)
 restart()
 check("survives a restart", tasks.get(ids[1])["done"] == ["b", "c", "d"])
+
+print("== closing needs a result ==")
+redirect()
+tid = tasks.create("write the report")
+try:
+    tasks.close(tid, "  ")
+    check("close without a result is refused", False)
+except tasks.TaskError as e:
+    check("close without a result is refused", "result" in str(e) and tasks.get(tid)["status"] == "open", str(e))
+tasks.add_steps(tid, ["outline", "draft", "send"])
+tasks.add_done_step(tid, "outline", 25)
+check("a planned step is ticked, not added", [(s["text"], s["done"]) for s in tasks.get(tid)["steps"]]
+      == [("outline", 1), ("draft", 0), ("send", 0)])
+try:
+    tasks.close(tid, "report written")
+    check("unticked steps need a reason", False)
+except tasks.TaskError as e:
+    check("unticked steps need a reason", "2 steps not ticked" in str(e) and tasks.get(tid)["status"] == "open", str(e))
+t = tasks.close(tid, "report written", why="he said not to send it")
+check("closed with the reason in the result", t["status"] == "done"
+      and tasks.get(tid)["result"] == "report written (left 2 steps: he said not to send it)", tasks.get(tid)["result"])
+try:
+    tasks.close(tid, "again")
+    check("can't close twice", False)
+except tasks.TaskError:
+    check("can't close twice", True)
+check("recent work lists it", [t["text"] for t in tasks.recent_done()] == ["write the report"])
+
+print("== finished tasks kept 30 days ==")
+old = tasks.create("ancient job")
+tasks.close(old, "done long ago")
+with sqlite3.connect(str(tasks.DB_PATH)) as c:
+    c.execute("UPDATE tasks SET closed_at = '2000-01-01T00:00:00+00:00' WHERE id = ?", (old,))
+restart()
+check("pruned on the next start", tasks.get(old) is None and tasks.get(tid) is not None)
+
+# --- the tools and the loop on top of the store --------------------------------
+import loop   # noqa: E402  (after the store tests: importing it is slow)
+import tools  # noqa: E402
+
+print("== set a task, two steps, sleep, restart ==")
+redirect()
+check("set", tools._tool_set_task({"task": "tidy the desktop into folders",
+                                    "done_when": "no loose files on the desktop"})
+      == "Noted: tidy the desktop into folders")
+tools._tool_note_progress({"step": "made Projects folder"})
+tools._tool_note_progress({"step": "moved the PDFs"})
+before = loop._system_message()
+check("prompt before", "Working on: tidy the desktop into folders. Done when: no loose files on the desktop. "
+      "Done so far: made Projects folder; moved the PDFs." in before, before[-300:])
+loop._history.clear()
+loop._on_sleep_or_exit()
+check("still current after sleep", tools.get_task() == "tidy the desktop into folders"
+      and tools.progress_line().endswith("Done so far: made Projects folder; moved the PDFs."))
+probe = (
+    "import sys, tasks; from pathlib import Path; tasks.DB_PATH = Path(sys.argv[1]); "
+    "import tools; print(tools.get_task()); print(tools.progress_line()); print(tools.tasks_line())")
+out = subprocess.run([sys.executable, "-c", probe, str(tasks.DB_PATH)], capture_output=True, text=True,
+                     cwd=str(Path(__file__).resolve().parent), timeout=120).stdout.splitlines()
+check("still current after a restart (new process)", out[:2] == [
+    "tidy the desktop into folders",
+    "Done when: no loose files on the desktop. Done so far: made Projects folder; moved the PDFs."], out)
+check("the prompt is no longer than before: no list line for one task", out[2:3] == [""], out)
+
+print("== close without a result is refused ==")
+r = tools._tool_set_task({"task": ""})
+check("refused", r.startswith("Not cleared.") and tools.get_task() == "tidy the desktop into folders", r)
+r = tools._tool_clear_tasks({"numbers": [1]})
+check("refused by number too", r.startswith("Nothing cleared") and tools.get_task() != "", r)
+r = tools._tool_set_task({"task": "", "result": "desktop sorted into 4 folders"})
+check("closed with a result", r == "Cleared. Nothing in progress." and tools.get_task() == "", r)
+check("the result is kept", tasks.recent_done()[0]["result"] == "desktop sorted into 4 folders")
+
+print("== the third strike stores a reason ==")
+tools._tool_add_task({"tasks": ["back up photos"]})
+real = tools._HANDLERS.get("check_time")
+tools._HANDLERS["check_time"] = lambda a: 1 / 0
+tools.dispatch("check_time", {})
+tools._HANDLERS["check_time"] = real
+check("a tool failure is remembered", tools._last_error == "check_time failed: ZeroDivisionError: division by zero",
+      tools._last_error)
+for n in range(1, tools.TASK_MAX_FAILS + 1):
+    blocked = tools.fail_task("back up photos")
+    check(f"strike {n}", blocked == (n == tools.TASK_MAX_FAILS))
+t = tasks.listed()[0]
+check("blocked with the last tool error", t["blocked"] and t["blocked_reason"]
+      == "check_time failed: ZeroDivisionError: division by zero", t["blocked_reason"])
+check("unblock_task shows it", "It was blocked by: check_time failed" in tools._tool_unblock_task({"number": 1}))
+for n in range(tools.TASK_MAX_FAILS):
+    tools.fail_task("back up photos")
+check("no tool error: 'no progress'", tasks.listed()[0]["blocked_reason"] == "no progress")
 
 print("== the real store ==")
 check("data/tasks.db untouched", (REAL_DB.stat().st_mtime_ns if REAL_DB.exists() else None) == REAL_STAT)
