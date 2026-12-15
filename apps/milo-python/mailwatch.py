@@ -12,6 +12,7 @@ between utterances (listen's soft_stop) so mail is noticed promptly.
 """
 from __future__ import annotations
 
+import re
 import threading
 import time
 from queue import Queue
@@ -31,6 +32,7 @@ arrived = threading.Event()              # set after every put, so a get after c
 _last_reply: dict[str, float] = {}       # sender address (casefolded) -> monotonic time queued
 _seen: list[str] = []
 _started = False
+_TASK_TAG_RE = re.compile(r"\[task \d+\]", re.IGNORECASE)   # same tag as selfwake.TASK_TAG_RE
 
 
 def _check(msg: dict[str, Any], now: float) -> dict[str, Any] | None:
@@ -41,6 +43,10 @@ def _check(msg: dict[str, Any], now: float) -> dict[str, Any] | None:
         ui.note(f"mail from {who} is automated - ignored")
         return None
     contact = contacts.find_by_email(msg.get("from_email") or "")
+    if (contact is None and _TASK_TAG_RE.search(msg.get("subject") or "")
+            and (msg.get("from_email") or "").casefold() == mail.friend_address().casefold()):
+        # His friend answering one of his "needs you" emails, even if not in the book.
+        contact = {"name": "my friend", "emails": [msg.get("from_email")]}
     if contact is None:
         ui.status(f"mail from {who} - not a contact, ignored")
         return None
