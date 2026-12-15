@@ -106,7 +106,7 @@ check lives in `llm.configured()`, called from `main()`.
 | `apps/milo-python/ui.py` | Everything Milo prints. Glyph vocabulary, color, wrapping, the verbosity gate, and the output lock. Stdlib-only and imports nothing from the project, same rule as `counters.py`. See [Terminal output](#terminal-output). |
 | `apps/milo-python/skills.py` | Milo's skills: `Skills/<name>/SKILL.md` (+ `scripts/*.py`) on the desktop. `scan` / `prompt_block` / `read` / `write` / `undo` / `run_script`. Imports only `docs`, `ui`, `counters`. See [Skills](#skills). |
 | `apps/milo-python/docs.py` | Milo's documents folder (desktop by default): `write_doc` / `list_files` / `read_doc` / `append_doc` / `make_folder` / `move_item` / `remove_folder`, plus the `resolve_in_dir` containment check. No overwrite, and nothing holding content is removed (only empty folders). |
-| `apps/milo-python/mail.py` | Gmail API wrapper: `send` / `fetch_recent` / `search`, auto-refreshing OAuth creds. |
+| `apps/milo-python/mail.py` | Gmail API wrapper: `send` (optionally as a threaded reply) / `fetch_recent` / `search`, auto-refreshing OAuth creds. |
 | `apps/milo-python/mailwatch.py` | Polls Milo's inbox every 60 s and queues mail from contacts for an announced auto-reply. See [Mail watcher](#mail-watcher-auto-reply-to-contacts). |
 | `apps/milo-python/contacts.py` | Milo's own contact book: one SQLite file at `data/contacts.db`, four fields (email is a list, in `contact_emails`), tiered name resolution, no delete. Stdlib only and imports nothing from the project. See [Contacts](#contacts). |
 | `apps/milo-python/auth_gmail.py` | One-time interactive OAuth bootstrap. Run by hand once → writes `token.json`. |
@@ -1530,8 +1530,21 @@ script is one-shot and can't call Milo's tools. This version polls instead:
   is the disclosure. The full body of a contact's email (quotes cut, capped at
   `mail.MAX_BODY_CHARS` = 3000) goes to the chat provider. That's the same
   surface as `read_email`, with a bigger excerpt.
-- Not built: reply threading headers (a `Re:` subject only), catching up on
-  mail received while he was off.
+- **Replies thread** (#18). `mail.fetch_full` returns the message's
+  `thread_id`, `message_id` and `references`. `_mail_turn` holds the message as
+  `tools`' **reply context** (`set_reply_context(msg)`, cleared in a `finally`),
+  and the `send_email` handler passes it to `mail.send(reply_to=...)` only when
+  `to` is exactly that sender (one address, case ignored). That sets the Gmail
+  `threadId` (on both the plain and the attachment upload path), `In-Reply-To`,
+  `References`, and the subject: Gmail threads only when all of them agree, so a
+  reply's subject is always `mail.reply_subject` of the original's (one `Re:`,
+  whatever the model wrote). A send to anyone else, to several addresses, or
+  outside a mail turn is a fresh email. The context is code-held state, never
+  passed through the model; it's the hook for answering on the right thread from
+  other code (the "Milo needs you" mail in #7).
+- Not built: catching up on mail received while he was off; reply-all/CC; a
+  resumed email task (one left unfinished at the end of the mail turn) sends
+  a fresh email, because the context ends with the turn.
 
 Smoke: `_smoke_mailwatch.py` (offline; Gmail faked, contacts redirected to a
 temp dir).

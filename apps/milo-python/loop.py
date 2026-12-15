@@ -1540,15 +1540,18 @@ def _mail_turn(item: dict) -> None:
         keys.interrupt.clear()
         ui.status("mail reply skipped - interrupted")
         return
-    re_subject = subject if subject.lower().startswith("re:") else f"Re: {subject or 'your email'}"
+    re_subject = mail.reply_subject(subject)
     prev = tools.drop_task()   # the task list stays, hidden while he answers the mail
     tools.pause_list(True)
+    # A send_email to the sender during this turn is a reply in the same thread.
+    tools.set_reply_context(msg)
     try:
         reply(MAIL_NUDGE.format(name=name, addr=msg.get("from_email", ""),
                                 subject=subject or "(no subject)",
                                 body=msg.get("body") or "(empty)",
                                 re_subject=re_subject))
     finally:
+        tools.set_reply_context(None)
         tools.pause_list(False)
         if prev and not tools._task:   # he cleared the email task
             tools.set_task_text(prev)
