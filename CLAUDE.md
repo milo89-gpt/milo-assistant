@@ -106,7 +106,7 @@ check lives in `llm.configured()`, called from `main()`.
 | `apps/milo-python/ui.py` | Everything Milo prints. Glyph vocabulary, color, wrapping, the verbosity gate, and the output lock. Stdlib-only and imports nothing from the project, same rule as `counters.py`. See [Terminal output](#terminal-output). |
 | `apps/milo-python/skills.py` | Milo's skills: `Skills/<name>/SKILL.md` (+ `scripts/*.py`) on the desktop. `scan` / `prompt_block` / `read` / `write` / `undo` / `run_script`. Imports only `docs`, `ui`, `counters`. See [Skills](#skills). |
 | `apps/milo-python/docs.py` | Milo's documents folder (desktop by default): `write_doc` / `list_files` / `read_doc` / `append_doc` / `make_folder` / `move_item` / `remove_folder`, plus the `resolve_in_dir` containment check. No overwrite, and nothing holding content is removed (only empty folders). |
-| `apps/milo-python/mail.py` | Gmail API wrapper: `send` / `fetch_recent` / `search`, auto-refreshing OAuth creds. |
+| `apps/milo-python/mail.py` | Gmail API wrapper: `send` (optionally as a threaded reply) / `fetch_recent` / `search`, auto-refreshing OAuth creds. |
 | `apps/milo-python/mailwatch.py` | Polls Milo's inbox every 60 s and queues mail from contacts for an announced auto-reply. See [Mail watcher](#mail-watcher-auto-reply-to-contacts). |
 | `apps/milo-python/contacts.py` | Milo's own contact book: one SQLite file at `data/contacts.db`, four fields (email is a list, in `contact_emails`), tiered name resolution, no delete. Stdlib only and imports nothing from the project. See [Contacts](#contacts). |
 | `apps/milo-python/auth_gmail.py` | One-time interactive OAuth bootstrap. Run by hand once → writes `token.json`. |
@@ -463,12 +463,16 @@ that changes behavior (speak before confirming, never guess an email, empty
 never clears, no delete). Leave out what the code enforces anyway. Schemas are
 built with the `_fn` / `_s` / `_i` / `_b` / `_a` helpers.
 
-⚠️ **`save_memory` still has a prompt-only confirm gate, and it doesn't hold.**
-In an A/B on `gpt-oss-20b`, both the old and trimmed wording called
+**`save_memory` has no confirm gate (#16).** It had a prompt-only one that
+didn't hold: in an A/B on `gpt-oss-20b`, both the old and trimmed wording called
 `save_memory` with `confirmed=true` on the first call, with nothing said aloud.
 `send_email` and `create_doc` had the same problem. On 2026-10-09 the user
 decided Milo generally does the right thing, so both now take a loose
-`confirmed` flag with no code gate. `save_memory` is still unfixed.
+`confirmed` flag with no code gate. `save_memory` went further and dropped the
+flag: the sleep-time writer saves without asking anyway, and a real two-call
+gate would cost a step on every save and fail in quiet sessions. It saves on the
+first call, ignores a stale `confirmed`, and its result tells Milo to say what
+he remembered in one sentence, after the fact.
 
 **Tool-call announcements** (`loop.py`): pure trust-builders, not LLM turns.
 Before each `tools.dispatch(...)`, the loop plays pre-rendered TTS so his friend
@@ -499,7 +503,7 @@ buffer that fails to render is silently skipped at play time.
 | `recall(query)` | Top-3 RAG query against the Chroma cold tier; bumps each hit's score by `RECALL_BUMP` (+0.05) — auto-promotes to hot if score crosses 0.75. Replaces the old regex `RECALL_TRIGGER_RE` path. |
 | `check_time()` | Local strftime. Windows uses `%#d`/`%#I` for no-zero-pad. |
 | `check_health()` | Milo's own vitals: CPU/RAM/disk, per-server resident size, network, and the live state of chat, STT, TTS, and memory, plus this session's error counts. Read-only, no confirm gate. Returns a nine-line report he's told to read out in full. See [Self-awareness](#self-awareness-check_health). |
-| `save_memory({learnings, instructions, topics, score, confirmed})` | **Two-turn flow.** Model must call once with `confirmed=false` (returns a reminder to say out loud what it's about to remember), then again with `confirmed=true`. Routes through `memory_writer.store_summary`, same auto-promote rule. Memories are Milo's own first-person recollections; the system prompt tells him to say it aloud first. |
+| `save_memory({learnings, instructions, topics, score})` | **No confirm gate**: saves on the first call; a `confirmed` sent anyway is ignored. The result tells Milo to say in one sentence what he just remembered, after the fact. Empty learnings and instructions store nothing. Routes through `memory_writer.store_summary`, same auto-promote rule. Memories are Milo's own first-person recollections. Smoke: `_smoke_writer.py --offline` (temp dir, faked embed). |
 | `web_search(query, num_results=5)` | DuckDuckGo HTML scrape (`html.duckduckgo.com/html/`). Unwraps `/l/?uddg=…` redirect links. The schema description still says "Google" — leftover from when we used Google's no-JS path (broken by a JS interstitial). The model is instructed never to read URLs aloud and to summarize sources by name (e.g. "Wikipedia, the BBC"). |
 | `send_email({to, subject, body, confirmed})` | **Loose gate: the `confirmed` flag alone decides**, no code gate. The prompt has Milo say who it's going to and the gist aloud first, and says he needn't read the whole message. Sends from Milo's own inbox via the Gmail API (`mail.send`). Sending is irreversible, so the spoken gist stays. Optional `attachments`: paths in the documents folder, found by `docs.find_file` (a bare name or a missing extension is searched for across the folder, and one match is used; a full path into the folder is accepted). Every attachment is checked **before** the confirm step and before sending, and one bad path sends nothing: the result lists every problem with its fix (pick between several matches, a close spelling, Gmail-blocked types like `.exe`, a file open elsewhere, over `MAX_ATTACH_BYTES` 18 MB, or more than `MAX_ATTACHMENTS` 10). With attachments the message goes as a media upload (Gmail's 25 MB ceiling), and a Gmail refusal comes back as one sentence. Smoke: `_smoke_attach.py` (offline). |
 | `read_email(count=5, unread_only=false)` | Most recent inbox messages via `mail.fetch_recent`. Returns a short numbered list (sender name + subject + snippet); addresses are never spoken aloud. |
@@ -1542,8 +1546,21 @@ script is one-shot and can't call Milo's tools. This version polls instead:
   is the disclosure. The full body of a contact's email (quotes cut, capped at
   `mail.MAX_BODY_CHARS` = 3000) goes to the chat provider. That's the same
   surface as `read_email`, with a bigger excerpt.
-- Not built: reply threading headers (a `Re:` subject only), catching up on
-  mail received while he was off.
+- **Replies thread** (#18). `mail.fetch_full` returns the message's
+  `thread_id`, `message_id` and `references`. `_mail_turn` holds the message as
+  `tools`' **reply context** (`set_reply_context(msg)`, cleared in a `finally`),
+  and the `send_email` handler passes it to `mail.send(reply_to=...)` only when
+  `to` is exactly that sender (one address, case ignored). That sets the Gmail
+  `threadId` (on both the plain and the attachment upload path), `In-Reply-To`,
+  `References`, and the subject: Gmail threads only when all of them agree, so a
+  reply's subject is always `mail.reply_subject` of the original's (one `Re:`,
+  whatever the model wrote). A send to anyone else, to several addresses, or
+  outside a mail turn is a fresh email. The context is code-held state, never
+  passed through the model; it's the hook for answering on the right thread from
+  other code (the "Milo needs you" mail in #7).
+- Not built: catching up on mail received while he was off; reply-all/CC; a
+  resumed email task (one left unfinished at the end of the mail turn) sends
+  a fresh email, because the context ends with the turn.
 
 Smoke: `_smoke_mailwatch.py` (offline; Gmail faked, contacts redirected to a
 temp dir).
@@ -1646,16 +1663,26 @@ forgotten (it drains into cold, where `recall` can pull it back).
   `127.0.0.1:8081` (OpenAI-compatible `/v1/embeddings`, 768-dim). Picked over
   Ollama to avoid a second model-server dependency. **Still fully local** — the
   Groq switch covers chat inference only, not embeddings.
-  - ⚠️ **Known quality gap, not yet fixed**: `memory.embed()` sends raw text with
-    no task prefix. nomic-embed-text v1.5 is trained to expect
-    `search_document: ` on stored text and `search_query: ` on queries, and
-    asymmetric question→statement matching degrades badly without them. Measured:
-    a cold row whose text is *about* KittenTTS does not appear in the top 10 for
-    "what does Milo use for text-to-speech?", while a statement-shaped query
-    matches it at rank 1. This likely makes the `recall` tool much weaker than it
-    should be. Fixing it means adding the prefixes **and re-embedding every
-    existing row** (~115 cold + ~26 hot), so it's a deliberate follow-up, not a
-    drive-by change.
+  - **Task prefixes, versioned.** nomic-embed-text v1.5 expects
+    `search_document: ` on stored text and `search_query: ` on queries; without
+    them a question barely matches the statement that answers it (measured: a
+    KittenTTS memory was outside the top 10 for "what does Milo use for
+    text-to-speech?", while a statement-shaped query found it at rank 1).
+    `memory.embed(text, kind="document"|"query")` adds the prefix itself, but only
+    when `meta.embed_version` says 2 (`memory.EMBED_VERSION`). A store whose
+    vectors predate the stamp reads as 1 and keeps the raw form on both sides, so
+    it never mixes forms. An empty store starts at 2. `_query` makes its own query
+    vector (Chroma's `query_texts` would embed it as a document), so `recall` and
+    `/memory <words>` both search in the query form.
+  - **`_reindex_embeddings.py`** moves a store to the current form: run with Milo
+    stopped and the embed server up. Dry run by default (re-embeds in memory,
+    prints before/after ranks for sample questions, changes nothing); `--apply`
+    backs up `memory.db` and `chroma/` to `data/backup-reindex-<stamp>/`, rewrites
+    only the vectors (`update` with embeddings, so text and metadata are never
+    copied), checks ids/text/metadata/SQLite rows are identical, then sets the
+    stamp last. A future embedding-model change is a bump of `EMBED_VERSION` and a
+    re-run. Smoke: `_smoke_memory.py` (offline, temp dir, fake nomic server;
+    `MILO_SMOKE_REAL_EMBED=1` runs it against the real one).
 
 **Thresholds and knobs** (in `memory.py`):
 
@@ -1731,11 +1758,9 @@ something with more decimals, widen the rounding to match.
    redirected), and covers the demote score and daily decay.
 4. **Phase 4 — RAG recall on demand**: now done as the `recall` *tool* rather
    than a regex trigger. Top-3 over hot + cold, +0.05 bump per cold hit,
-   auto-promote ≥ 0.75. Always-top-3 (no similarity floor). Smoke `_smoke_phase4.py`.
-   ⚠️ **This smoke currently fails** (pre-existing): it drives
-   `loop._recall_for_turn`, which was **deleted** in the move to the `recall` tool —
-   only a comment in `tools.py:274` still references it. To fix, rewrite it against
-   `tools.dispatch("recall", ...)`.
+   auto-promote ≥ 0.75. Always-top-3 (no similarity floor). Smoke `_smoke_phase4.py`:
+   drives `tools.dispatch("recall", ...)` in a temp dir with a fake bag-of-words
+   embed, so it runs offline (`MILO_SMOKE_REAL_EMBED=1` uses the server on 8081).
 
 **Scoring rubric** (used by `memory_writer.SUMMARY_SYSTEM_PROMPT` and the
 `save_memory` tool schema). Since `NEW_MEMORY_FLOOR` landed, score sets **how long
@@ -1885,8 +1910,8 @@ intentionally a separate file.
   checks all three. The prompt doesn't list tools: add a line to
   `SYSTEM_PROMPT` only for behavior the schema can't carry.
 - **`SYSTEM_PROMPT` (rewritten 2026-10-19)** is first person and in short
-  sections: who I am, how I talk, before I act (one confirm rule for all six
-  writers), tasks, what I can't do, email and contacts, files, skills,
+  sections: who I am, how I talk, before I act (one confirm rule for all five
+  writers; `save_memory` left the list in #16), tasks, what I can't do, email and contacts, files, skills,
   web_search, check_health. ~3.0k chars, down from 7.2k: the 30-tool list
   repeated the schemas and is gone, and `pbi_mcp`'s id rules moved into its
   schema. The memory block header is "Things I remember:" to match.
@@ -1895,13 +1920,18 @@ intentionally a separate file.
   current `reply()` call so the Phase 2 summarizer sees clean pairs.
 - The system prompt is composed *fresh each turn* by `_system_message()`
   (base prompt + hot memory block).
-- **In-session rolling history**: each `reply()` ships the last
-  `HISTORY_TURN_PAIRS` (default 10) prior user/assistant pairs plus the
-  current user message via `_recent_history_messages()`. `_history` itself
-  stays unbounded inside an awake session so the memory writer sees the
-  full transcript at sleep; the LLM only sees the recent slice. Cross-
-  session continuity comes from the hot-memory block, not the buffer —
-  `_history` is drained on every sleep.
+- **In-session rolling history**: each `reply()` ships the exchanges since
+  `_history_start` word for word, plus the current user message, up to
+  `HISTORY_MAX_CHARS` together with a short first-person note at the top, via
+  `_recent_history_messages()`. Past that, after he has answered, the oldest
+  half is folded into the note in the background (`compress_old`, the same
+  helper as the task step log); the fold lands only at the next turn's start,
+  so a turn's rounds all see the same history. If the summary fails it falls
+  back to the last `HISTORY_TURN_PAIRS` (10) pairs. `_history` itself stays
+  unbounded inside an awake session so the memory writer sees the full
+  transcript at sleep; the note ends at sleep too. Cross-session continuity
+  comes from the hot-memory block, not the buffer — `_history` is drained on
+  every sleep. After touching any of this, run `_smoke_history.py` (offline).
 - `_speak_goodbye()` is intentionally history-free — the meta-cue prompt
   shouldn't be biased by what his friend just said.
 - For UI changes here (none today; this is a CLI/voice app), prefer to drive
