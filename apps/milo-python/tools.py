@@ -1,8 +1,8 @@
 """Tools available to the Milo LLM via OpenAI-style function calling.
 
 Today's tools:
-- ``recall``: RAG query against cold memory (chroma). Replaces the old
-  regex-hotword recall path in ``loop.py``.
+- ``recall``: RAG query over hot and cold memory (chroma), top 3; cold hits get
+  a score bump. Smoke: ``_smoke_phase4.py``.
 - ``check_time``: returns the current local date/time.
 - ``check_health``: Milo's read on his own body and services - CPU/RAM strain,
   disk, network, and the live state of chat, STT, TTS, and memory, plus the
