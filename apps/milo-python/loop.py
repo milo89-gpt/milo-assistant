@@ -39,6 +39,7 @@ import llm
 import mail
 import mailwatch
 import models
+import sessions
 import skills
 import speak
 import stt
@@ -172,6 +173,7 @@ TOOL_LABEL_TEXTS: dict[str, str] = {
     "undo_skill": "Putting that skill back.",
     "run_script": "Running one of my scripts.",
     "pbi_mcp": "Checking Poop Busters.",
+    "my_sessions": "Checking what I've been up to.",
 }
 _STALL_AUDIO = None
 _TOOL_LABEL_AUDIO: dict[str, object] = {}
@@ -610,14 +612,16 @@ def _ago(seconds: float) -> str:
     return f"{days}d{hours}h ago" if hours else f"{days}d ago"
 
 
-def _mark_wake() -> None:
-    """Record an asleep->awake edge: remember the *previous* wake, stamp this one.
+def _mark_wake(trigger: str = "friend_voice") -> None:
+    """Record an asleep->awake edge: remember the *previous* wake, stamp this one,
+    and open a session (`sessions.TRIGGERS` says what woke him).
 
     Reads before writing, so `_last_wake_ts` holds the prior wake for the whole
     session that's starting - that's the gap Milo was away for. Best-effort.
     """
     global _last_wake_ts
     now = time.time()
+    sessions.open(trigger, now=now)
     try:
         _last_wake_ts = float(LAST_WAKE_FILE.read_text().strip())
     except Exception:
@@ -669,6 +673,9 @@ def _system_message() -> str:
         parts[-1] += f" Working on: {tools.get_task()}."
         if tools.progress_line():
             parts[-1] += f" {tools.progress_line()}"
+    earlier = sessions.prompt_block()   # after the clock line: the cached prefix is above
+    if earlier:
+        parts.append(earlier)
     if _memory_block:
         parts.append(_memory_block)
     return "\n\n".join(parts)
@@ -1558,24 +1565,28 @@ def _mail_turn(item: dict) -> None:
         _resume_blocked = _turn_interrupted or _turn_calls <= _turn_failed
 
 
-def _on_sleep_or_exit() -> None:
-    """Drain `_history` into a memory summary. Called at sleep + at loop exit."""
+def _on_sleep_or_exit(ending: str = "slept") -> None:
+    """Drain `_history` into a memory summary and close the session. Called at
+    sleep, when a meeting starts, and at loop exit."""
     global _history, _resumes, _resume_blocked, _seeded_task
     _resumes, _resume_blocked = 0, False
+    task = tools.get_task()
     tools.drop_task(forget=True)  # set_task is session-scoped; the task list is kept
     _seeded_task = ""
-    if not _history:
-        return
-    if not _MEMORY_OK:
-        _history = []
-        return
+    line = ""
     try:
-        mem_id = memory_writer.summarize_and_store(_history)
-        if mem_id:
-            ui.note(f"memory: wrote {mem_id}")
-    except Exception as e:
-        ui.warn(f"memory write failed: {type(e).__name__}: {e}")
-    _history = []
+        if _history and _MEMORY_OK:
+            try:
+                mem_id, line = memory_writer.summarize_store_and_line(_history)
+                if mem_id:
+                    ui.note(f"memory: wrote {mem_id}")
+            except Exception as e:
+                ui.warn(f"memory write failed: {type(e).__name__}: {e}")
+    finally:
+        # Even on a Ctrl-C mid-summary: no line of his own means code writes one.
+        sessions.close(line, task=task, ending=ending,
+                       tools_used=sessions.tools_from_history(_history))
+        _history = []
 
 
 def capture_and_transcribe(*, onset_timeout: float | None = None,
@@ -1846,6 +1857,7 @@ SLASH_HELP = [
     "  /skills [show|undo <name>] - my skills, from the Skills folder on the desktop",
     "  /memory [words] - my whole system prompt, or search my older memories",
     "  /health - my vitals, printed instead of read aloud",
+    "  /sessions [days] - what I did each time I was awake (today, or the last N days)",
     "  /silent - toggle: replies are printed, not spoken",
     "  /sleep - same as \"Milo, sleep\"",
     "  /help - this",
@@ -1973,6 +1985,16 @@ def _handle_awake_cmd(arg: str) -> str | None:
     ui.event(f"awake timeout set to {_awake_timeout_s}s" if _awake_timeout_s != float("inf") else "awake timeout set to forever")
     return None
 
+
+def _slash_sessions(arg: str) -> None:
+    """/sessions: today's sessions; /sessions 7: the last week. Read-only."""
+    days = min(int(arg), sessions.SESSIONS_KEEP_DAYS) if arg.isdigit() and int(arg) > 0 else 1
+    rows = sessions.search(days)
+    ui.event("sessions", detail="today" if days == 1 else f"last {days} days")
+    ui.block("\n".join(sessions.dated_line(r, extra=True) for r in rows)
+             if rows else "nothing logged")
+
+
 def _slash_command(text: str) -> str | None:
     """A typed line starting with "/". Never wakes Milo, never reaches the LLM.
     Returns "sleep" when the caller should put him to sleep."""
@@ -1991,6 +2013,8 @@ def _slash_command(text: str) -> str | None:
     elif cmd == "health":
         ui.event("health")
         ui.block(health.report())
+    elif cmd == "sessions":
+        _slash_sessions(arg)
     elif cmd == "silent":
         global _silent
         _silent = not _silent
@@ -2286,7 +2310,8 @@ def run_meeting_mode() -> None:
     and return cleanly to the main loop.
     """
     # Close out any prior awake conversation so its memory doesn't mix with the meeting.
-    _on_sleep_or_exit()
+    _on_sleep_or_exit("meeting")
+    sessions.open("meeting")
 
     ui.event("meeting started", detail="recording silently")
     _play_announcements(_MEETING_START_AUDIO)
@@ -2406,6 +2431,9 @@ def run_meeting_mode() -> None:
                 pass
     else:
         ui.note("meeting: no speech captured - skipping summary/email/memory")
+    # One session for the whole meeting; nothing said means nothing logged.
+    sessions.close(sessions.meeting_line((final.get("topics") or []) if all_lines else []),
+                   ending="meeting ended", turns=len(all_lines), steps=0)
 
     if tf is not None:
         try:
@@ -2508,7 +2536,7 @@ def main() -> int:
                     # 2. Check if any background scripts just finished to wake him
                     if _check_scripts_and_wake():
                         ui.event("Background process finished")
-                        _mark_wake()
+                        _mark_wake("own_timer")
                         counters.mark_session()
                         awake = True
                         # Trigger a turn to let him report on the script
@@ -2518,7 +2546,7 @@ def main() -> int:
                 kind, transcript, echoed = got
                 if kind == "mail":
                     # Mail from a contact wakes him; the announcement is the chime.
-                    _mark_wake()
+                    _mark_wake("email")
                     counters.mark_session()
                     awake = True
                     _mail_turn(transcript)
@@ -2549,7 +2577,7 @@ def main() -> int:
                     _play_random(_WAKE_AUDIO)
                 # Roll the wake stamp before replying so this turn's system
                 # prompt already carries "last awake <gap>".
-                _mark_wake()
+                _mark_wake("friend_typed" if typed else "friend_voice")
                 # Rebase the turn/tool-call counters so check_health can say
                 # "since I woke up" instead of "since the process started".
                 counters.mark_session()
@@ -2621,7 +2649,7 @@ def main() -> int:
                     awake = False
                     continue
     finally:
-        _on_sleep_or_exit()
+        _on_sleep_or_exit("shutdown")
 
 
 if __name__ == "__main__":
