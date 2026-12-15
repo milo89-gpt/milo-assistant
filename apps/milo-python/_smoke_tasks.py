@@ -176,8 +176,13 @@ r = tools._tool_set_task({"task": "", "result": "desktop sorted into 4 folders"}
 check("closed with a result", r == "Cleared. Nothing in progress." and tools.get_task() == "", r)
 check("the result is kept", tasks.recent_done()[0]["result"] == "desktop sorted into 4 folders")
 
-print("== the third strike stores a reason ==")
+print("== the third strike stores a reason (questions full: still a bare block) ==")
 tools._tool_add_task({"tasks": ["back up photos"]})
+# Since #12 the third strike parks a task on a question; with MAX_OPEN_QUESTIONS
+# already waiting it falls back to the block these checks were written for.
+fillers = [tasks.create(f"waiting job {i}") for i in range(tools.MAX_OPEN_QUESTIONS)]
+for f in fillers:
+    tasks.ask(f, "which one?")
 real = tools._HANDLERS.get("check_time")
 tools._HANDLERS["check_time"] = lambda a: 1 / 0
 tools.dispatch("check_time", {})
@@ -194,6 +199,147 @@ check("unblock_task shows it", "It was blocked by: check_time failed" in tools._
 for n in range(tools.TASK_MAX_FAILS):
     tools.fail_task("back up photos")
 check("no tool error: 'no progress'", tasks.listed()[0]["blocked_reason"] == "no progress")
+
+print("== plan first ==")
+redirect()
+check("no task, no plan", tools._tool_plan_task({"steps": ["a"]}).startswith("No task in progress"))
+tools._tool_set_task({"task": "pay the October invoices"})
+check("too many steps refused", tools._tool_plan_task({"steps": [f"s{i}" for i in range(tools.PLAN_MAX_STEPS + 1)]})
+      .startswith("No plan saved") and not tasks.listed()[0]["steps"])
+check("empty plan refused", tools._tool_plan_task({"steps": [" ", ""]}).startswith("No plan saved"))
+plan = ["find the October invoices", "total them", "check the total against the bank",
+        "write the summary", "email the summary to Sam", "file the invoices"]
+r = tools._tool_plan_task({"steps": plan})
+check("planned", r == "Planned. Plan: 0 of 6 done. Next: step 1, find the October invoices.", r)
+check("stored in order, unticked", [(s["text"], s["done"], s["planned"]) for s in tasks.listed()[0]["steps"]]
+      == [(t, 0, 1) for t in plan])
+check("prompt: count and next step only", tools.progress_line()
+      == "Plan: 0 of 6 done. Next: step 1, find the October invoices." and "file the invoices" not in loop._system_message())
+r = tools._tool_note_progress({"step": "1"})
+check("tick by number", r == "Ticked step 1. Plan: 1 of 6 done. Next: step 2, total them.", r)
+r = tools._tool_note_progress({"step": "totalled the invoices: 4,210 dollars"})
+check("tick by most of the words: Next moves to step 3", r.startswith("Ticked step 2.")
+      and tools.progress_line() == "Plan: 2 of 6 done. Next: step 3, check the total against the bank.", r)
+check("a tick by 'step 2' again says so, doesn't fail", tools._tool_note_progress({"step": "step 2"})
+      .startswith("Already ticked step 2"))
+r = tools._tool_note_progress({"step": "called the bank about a fee"})
+check("no match: kept as a note, outside the plan", r.startswith("Noted, outside the plan.")
+      and tools.progress_line().endswith("Next: step 3, check the total against the bank. "
+                                         "Done so far: called the bank about a fee."), tools.progress_line())
+check("out-of-range number: says so, stores nothing, never an error", tools._tool_note_progress({"step": "9"})
+      .startswith("Nothing ticked: my plan has steps 1 to 6."))
+r = tools._tool_plan_task({"steps": ["ask Sam for the bank statement", "check the total against it",
+                                     "email the summary to Sam"]})
+check("replan keeps the two done steps", r == "Replanned. Plan: 2 of 5 done. Next: step 3, ask Sam for the bank statement.", r)
+check("done steps and notes untouched", [s["text"] for s in tasks.listed()[0]["steps"] if s["done"]]
+      == ["find the October invoices", "total them", "called the bank about a fee"])
+report = tools.tasks_report()
+check("/tasks prints the plan", "[x] 1. find the October invoices" in report
+      and "[ ] 3. ask Sam for the bank statement" in report, report)
+check("/tasks runs", loop._slash_command("/tasks") is None)
+for k in (3, 4, 5):
+    tools._tool_note_progress({"step": str(k)})
+check("all done", tools.progress_line().startswith("Plan: all 5 steps done."), tools.progress_line())
+# Five done steps: since #11 the first close asks for one look first.
+check("a finished plan needs no reason (only the one look, #11)",
+      tools._tool_set_task({"task": "", "result": "paid"}).startswith("Not cleared. Before I call"))
+check("then it closes", tools._tool_set_task({"task": "", "result": "paid, it's in the bank app"})
+      .startswith("Cleared"))
+
+print("== check before done ==")
+redirect()
+tools._last_tool = None
+tools._tool_set_task({"task": "sort the invoices into folders", "done_when": "every invoice is in a month folder"})
+for i in range(6):
+    tools._tool_note_progress({"step": f"moved batch {i}"})
+r = tools._tool_set_task({"task": "", "result": "sorted"})
+check("a six-step task: the first close asks for one look",
+      r.startswith("Not cleared. Before I call 'sort the invoices into folders' done, I take one look to check: "
+                   "every invoice is in a month folder.") and tools.get_task() == "sort the invoices into folders", r)
+r = tools._tool_set_task({"task": "", "result": "sorted; listed the folders, all 12 months there"})
+check("the second close goes through", r == "Cleared. Nothing in progress." and tools.get_task() == "", r)
+check("with his result as said", tasks.recent_done()[0]["result"] == "sorted; listed the folders, all 12 months there")
+
+tools._tool_set_task({"task": "rename two files"})
+tools._tool_note_progress({"step": "renamed a"})
+tools._tool_note_progress({"step": "renamed b"})
+check("a two-step task closes at once", tools._tool_set_task({"task": "", "result": "both renamed"})
+      == "Cleared. Nothing in progress.")
+
+real_send = tools._HANDLERS["send_email"]
+tools._HANDLERS["send_email"] = lambda a: "Sent to sam@example.com."
+tools._tool_set_task({"task": "email Sam the October total"})
+for i in range(5):
+    tools._tool_note_progress({"step": f"step {i}"})
+tools.dispatch("send_email", {"to": "sam@example.com"})
+tools._tool_note_progress({"step": "emailed Sam"})   # bookkeeping after it doesn't hide the proof
+r = tools._tool_set_task({"task": "", "result": "Sam has the total"})
+check("last step a successful send_email: closes at once", r == "Cleared. Nothing in progress.", r)
+check("the result says what was checked", tasks.recent_done()[0]["result"]
+      == "Sam has the total Checked: Sent to sam@example.com.", tasks.recent_done()[0]["result"])
+
+tools._HANDLERS["send_email"] = lambda a: "Not sent: no such address."
+tools._tool_set_task({"task": "email Ann the total"})
+for i in range(5):
+    tools._tool_note_progress({"step": f"step {i}"})
+tools.dispatch("send_email", {"to": "ann@example.com"})
+check("a send that didn't go out proves nothing", tools._tool_set_task({"task": "", "result": "sent"})
+      .startswith("Not cleared. Before I call"))
+tools._HANDLERS["send_email"] = real_send
+check("closed on the second try", tools._tool_set_task({"task": "", "result": "it never sent; told Ann"})
+      .startswith("Cleared"))
+tools._tool_set_task({"task": "back up the photos"})
+for i in range(4):
+    tools._tool_note_progress({"step": f"copied folder {i}"})
+r = tools._tool_set_task({"task": ""})
+check("a close without a result is refused by the store first", "say what came of it" in r, r)
+check("so the check is still asked once", tools._tool_set_task({"task": "", "result": "backed up"})
+      .startswith("Not cleared. Before I call 'back up the photos' done"))
+check("and the next close goes through", tools._tool_set_task({"task": "", "result": "backed up, 4 folders on the drive"})
+      .startswith("Cleared"))
+
+tools._tool_add_task({"tasks": ["tidy the downloads folder"]})
+for i in range(4):
+    tools._tool_note_progress({"step": f"moved {i}"})
+r = tools._tool_clear_tasks({"numbers": [1], "result": "tidy"})
+check("clear_tasks asks too, and leaves it open", "Before I call 'tidy the downloads folder' done" in r
+      and tools.get_task() == "tidy the downloads folder", r)
+check("then clears", tools._tool_clear_tasks({"numbers": [1], "result": "listed it: 4 folders, no loose files"})
+      == "Cleared 1. 0 left.")
+
+print("== ask when stuck ==")
+redirect()
+check("no task: nothing to park", tools._tool_ask_friend({"question": "which one?"}).startswith("No task"))
+tools._tool_set_task({"task": "pay the gas bill"})
+check("empty question refused", tools._tool_ask_friend({"question": " "}).startswith("Nothing asked"))
+r = tools._tool_ask_friend({"question": "Is it the March bill or the April one?"})
+check("ask_friend sets waiting", r.startswith("Parked 'pay the gas bill' until my friend answers. I ask it now")
+      and tasks.listed()[0]["status"] == "waiting" and tools.get_task() == "", r)
+check("/tasks shows it", "[waiting on my friend]" in tools.tasks_report()
+      and "asked: Is it the March bill or the April one?" in tools.tasks_report(), tools.tasks_report())
+check("a waiting task isn't struck", tools.fail_task("pay the gas bill") is False and tasks.listed()[0]["fails"] == 0)
+check("it survives a restart", (restart(), tasks.listed()[0]["waiting"])[1])
+check("questions built in code", tools._question_from("tidy", "no progress")
+      == "I've tried 'tidy' 3 times and I'm getting nowhere. What am I missing?"
+      and tools._question_from("tidy", "move_items failed: DocsError: Tidy is not a folder")
+      == "I couldn't move things 3 times on 'tidy': Tidy is not a folder. How should I go on?")
+
+print("== a store from before plans gets the new columns ==")
+d = redirect()
+with sqlite3.connect(str(tasks.DB_PATH)) as c:
+    c.executescript("""
+        CREATE TABLE tasks (id INTEGER PRIMARY KEY, text TEXT NOT NULL, done_when TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'open', origin TEXT NOT NULL DEFAULT 'friend',
+            fails INTEGER NOT NULL DEFAULT 0, blocked_reason TEXT NOT NULL DEFAULT '',
+            result TEXT NOT NULL DEFAULT '', position REAL NOT NULL, created_at TEXT NOT NULL, closed_at TEXT);
+        CREATE TABLE steps (task_id INTEGER NOT NULL, n INTEGER NOT NULL, text TEXT NOT NULL,
+            done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (task_id, n));
+        INSERT INTO tasks (text, position, created_at) VALUES ('old job', 1, '2026-12-01T00:00:00+00:00');
+        INSERT INTO steps (task_id, n, text, done) VALUES (1, 1, 'did a thing', 1);""")
+restart()
+t = tasks.listed()[0]
+check("old steps read as notes", t["steps"] == [{"n": 1, "text": "did a thing", "done": 1, "planned": 0, "fails": 0}],
+      t["steps"])
 
 print("== the real store ==")
 check("data/tasks.db untouched", (REAL_DB.stat().st_mtime_ns if REAL_DB.exists() else None) == REAL_STAT)

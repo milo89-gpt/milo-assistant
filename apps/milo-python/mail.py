@@ -107,34 +107,65 @@ def _service():
 # --------------------------------------------------------------------------- #
 # Send
 # --------------------------------------------------------------------------- #
+_RE_PREFIX = re.compile(r"^\s*(?:re\s*(?:\[\d+\])?\s*:\s*)+", re.I)
+
+
+def reply_subject(subject: str) -> str:
+    """The subject for a reply: one "Re: " in front, however many the thread has
+    piled up ("Re: Re: Routes" -> "Re: Routes")."""
+    return "Re: " + (_RE_PREFIX.sub("", subject or "").strip() or "your email")
+
+
 def send(to: str, subject: str, body: str,
-         attachments: list[tuple[str, bytes]] | None = None) -> None:
+         attachments: list[tuple[str, bytes]] | None = None,
+         reply_to: dict[str, Any] | None = None) -> None:
     """Send a plaintext email from the authorized account, with optional
-    (filename, bytes) attachments. Raises on failure."""
+    (filename, bytes) attachments. Raises on failure.
+
+    `reply_to` makes it a reply in an existing conversation: a dict with the
+    original's `thread_id`, `message_id` and `references` (as `fetch_full`
+    returns them) and its `subject`. Gmail files a message into a thread only
+    when the threadId, the In-Reply-To / References headers and the subject all
+    agree, so the subject becomes `reply_subject` of the original's."""
     to = (to or "").strip()
     if not to:
         raise ValueError("No recipient address.")
 
     msg = EmailMessage()
     msg["To"] = to
-    msg["Subject"] = subject or "(no subject)"
+    if reply_to:
+        msg["Subject"] = reply_subject(reply_to.get("subject") or subject)
+        parent = (reply_to.get("message_id") or "").strip()
+        if parent:
+            msg["In-Reply-To"] = parent
+            msg["References"] = " ".join(
+                [*(reply_to.get("references") or "").split(), parent])
+    else:
+        msg["Subject"] = subject or "(no subject)"
     msg.set_content(body or "")
     for name, data in attachments or []:
         ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
         main, sub = ctype.split("/", 1)
         msg.add_attachment(data, maintype=main, subtype=sub, filename=name)
 
+    # Both paths carry the threadId: without it Gmail starts a new conversation
+    # in Milo's own Sent view even when the headers are right.
+    send_body: dict[str, Any] = {}
+    thread_id = (reply_to or {}).get("thread_id")
+    if thread_id:
+        send_body["threadId"] = thread_id
     if attachments:
         # A media upload takes messages up to Gmail's 25 MB; a JSON raw body
         # tops out far lower.
         from googleapiclient.http import MediaIoBaseUpload
         media = MediaIoBaseUpload(io.BytesIO(msg.as_bytes()), mimetype="message/rfc822",
                                   resumable=True)
-        _service().users().messages().send(userId="me", body={}, media_body=media).execute()
+        _service().users().messages().send(userId="me", body=send_body,
+                                           media_body=media).execute()
         return
     # Gmail's raw field wants base64*url* (not standard base64).
-    raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
-    _service().users().messages().send(userId="me", body={"raw": raw}).execute()
+    send_body["raw"] = base64.urlsafe_b64encode(msg.as_bytes()).decode()
+    _service().users().messages().send(userId="me", body=send_body).execute()
 
 
 # --------------------------------------------------------------------------- #
@@ -290,12 +321,17 @@ def _is_auto(headers: list[dict[str, str]]) -> bool:
 
 
 def fetch_full(msg_id: str) -> dict[str, Any]:
-    """One message: the read_email fields plus `body` (plain text, quotes cut)
-    and `auto` (machine-sent)."""
+    """One message: the read_email fields plus `body` (plain text, quotes cut),
+    `auto` (machine-sent), and what a reply needs to thread: `thread_id`
+    (Gmail's conversation id), `message_id` and `references` (its headers)."""
     msg = _service().users().messages().get(userId="me", id=msg_id, format="full").execute()
     out: dict[str, Any] = dict(_summarize(msg))
     payload = msg.get("payload") or {}
+    headers = payload.get("headers") or []
     out["id"] = msg_id
     out["body"] = _strip_quoted(_plain_text(payload)) or out["snippet"]
-    out["auto"] = _is_auto(payload.get("headers") or [])
+    out["auto"] = _is_auto(headers)
+    out["thread_id"] = msg.get("threadId") or ""
+    out["message_id"] = _header(headers, "Message-ID").strip()
+    out["references"] = " ".join(_header(headers, "References").split())
     return out
