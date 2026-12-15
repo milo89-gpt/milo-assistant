@@ -136,6 +136,24 @@ MAX_TASKS = 30
 # times while it's next gets "change the plan or ask" instead of a third try.
 PLAN_MAX_STEPS = 12
 STEP_MAX_FAILS = 2
+
+# Check before done (#11): closing a task that took VERIFY_MIN_STEPS or more
+# steps first asks for one look, once per task (_confirm_gate, keyed on the task
+# id). A writer tool that just succeeded is that look already: its success line
+# is the proof, so no step is spent. _last_tool is the last real tool call
+# (task bookkeeping tools don't count), as dispatch saw it.
+VERIFY_MIN_STEPS = 4
+_PROVES_DONE = {
+    "send_email": ("Sent to ",),
+    "create_doc": ("Saved as ", "Saved on the desktop as "),
+    "append_to_doc": ("Added that to the end of ",),
+    "move_items": ("Moved ", "Renamed "),
+    "rename_items": ("Renamed ",),
+}
+_TASK_TOOLS = frozenset({"set_task", "add_task", "clear_tasks", "note_progress",
+                         "plan_task", "unblock_task"})
+_last_tool: tuple[str, str, bool] | None = None   # (name, result, failed)
+_pending_checks: dict[str, None] = {}
 _STOP_WORDS = frozenset({"a", "an", "the", "to", "of", "and", "for", "in", "on", "at", "my",
                          "i", "it", "is", "with", "from", "by", "into", "all", "his", "her",
                          "them", "they", "this", "that", "these", "those", "me", "up"})
@@ -839,17 +857,50 @@ def _remember_task(mem_id: str, content: str, score: float, topic: str, task: st
         ui.warn_once("task-memory", f"task not saved to memory: {type(e).__name__}")
 
 
+def _proof() -> str:
+    """The last real tool's success line, when it was a writer that succeeded."""
+    if _last_tool is None:
+        return ""
+    name, result, failed = _last_tool
+    ok = not failed and "Couldn't" not in result and name in _PROVES_DONE
+    return result if ok and result.startswith(_PROVES_DONE[name]) else ""
+
+
+def _before_close(t: dict, result: str) -> tuple[str, str]:
+    """The close path's hook: (held, result). A non-empty `held` goes back to the
+    model and the task stays open; otherwise `result` is what gets stored. Runs
+    only on a close the store would accept, so a refusal doesn't use it up.
+    #11's check is here; #4's "save this as a skill?" offer can attach here too."""
+    if sum(1 for s in t["steps"] if s["done"]) < VERIFY_MIN_STEPS:
+        return "", result
+    proof = _proof()
+    if proof:          # the writer's own success line is the look: no step spent
+        return "", f"{result} Checked: {proof}"
+    what = t["done_when"] or "what the job was meant to produce is really there"
+    held = _confirm_gate(
+        _pending_checks, f"check:{t['id']}", True,
+        f"Before I call '{t['text']}' done, I take one look to check: {what}. One look "
+        "only (read the file, search my sent mail, list the folder), then I close it again "
+        "with a result that says what I saw.")
+    return held or "", result
+
+
 def _close(t: dict, result: str, why: str) -> str:
     """Close one task with the store's rules. Returns "" on success, or the
-    refusal to hand back to the model."""
+    refusal (or the check, see _before_close) to hand back to the model."""
+    global _last_error, _last_tool
+    if result and (why or all(s["done"] for s in t["steps"])):
+        held, result = _before_close(t, result)
+        if held:
+            return held
     try:
         tasks.close(t["id"], result, why)
     except tasks.TaskError as e:
         return str(e)
-    global _last_error
     if _set_id() == t["id"]:
         tasks.set_meta("set_task_id", None)
     _last_error = ""
+    _last_tool = None   # its proof belongs to this task, not the next
     return ""
 
 
@@ -2048,14 +2099,18 @@ FREE_TOOLS = frozenset({"read_skill", "use_tools"})
 def dispatch(name: str, args: Any) -> str:
     """Run a tool by name. Always returns a string, even on failure, so the
     LLM gets something to react to instead of the loop crashing."""
-    global _last_error
+    global _last_error, _last_tool
     handler = _HANDLERS.get(name)
     if handler is None:
         return f"Unknown tool: {name!r}"
     counters.bump(counters.TOOL_CALLS)
+    errors = counters.get(counters.TOOL_ERRORS)
     try:
-        return handler(_coerce_args(args))
+        result, failed = handler(_coerce_args(args)), False
     except Exception as e:
         counters.bump(counters.TOOL_ERRORS)
         _last_error = _line(f"{name} failed: {type(e).__name__}: {e}")
-        return f"Tool {name!r} failed: {type(e).__name__}: {e}"
+        result, failed = f"Tool {name!r} failed: {type(e).__name__}: {e}", True
+    if name not in _TASK_TOOLS:   # for "did the last step prove it's done" (#11)
+        _last_tool = (name, result, failed or counters.get(counters.TOOL_ERRORS) > errors)
+    return result

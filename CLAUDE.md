@@ -600,6 +600,16 @@ Memory can't help: it's written at sleep and read at startup. The fixes:
   the plan's next step (`steps.fails`); at `STEP_MAX_FAILS` (2) the tool result and
   the continue nudge say "change the plan or ask", and a replan starts the count over.
   The check-in between rounds carries `(My plan: 2 of 6 steps done.)`.
+- **Check before done** (#11): closing a task (by `set_task("", result)` or
+  `clear_tasks`) with `VERIFY_MIN_STEPS` (4) or more done steps first returns "Before I
+  call 'X' done, I take one look to check: <done_when>..." and leaves it open; the next
+  close goes through (`_confirm_gate` keyed `check:<task id>`, so it never loops). It
+  runs only on a close the store would accept, so a refused close doesn't use it up.
+  Where the last real tool call (`tools._last_tool`, set in `dispatch`, task tools
+  skipped) was a writer that succeeded (`_PROVES_DONE`: `send_email`, `create_doc`,
+  `append_to_doc`, `move_items`, `rename_items`, by their success line), that is the
+  look: it closes at once and the result gets ` Checked: <that line>`. Code closes
+  (`set_task_text("")`) skip it. The hook is `tools._before_close`.
 - **Rounds** (task batching): while a task is set, a turn that runs out of steps
   keeps going instead of stopping, up to `TASK_BATCHES` (10) rounds of
   `MAX_TOOL_CALLS` steps, so 50 steps in one spoken turn. `MAX_TOOL_CALLS` itself was
