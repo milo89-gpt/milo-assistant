@@ -445,7 +445,7 @@ def test_tools_and_budget() -> None:
 if __name__ == "__main__":
     before = _snapshot(REAL_SKILLS)
     real = (docs.DOCS_DIR, skills.ALLOWLIST_FILE, skills.AUDIT_LOG, skills.RUNS_DIR,
-            skills.STATS_FILE, tools.TASKS_FILE)
+            skills.STATS_FILE, tools.tasks.DB_PATH)
     real_data = [p.stat().st_mtime_ns if p.exists() else None for p in real[1:]]
     with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as data:
         docs.DOCS_DIR = Path(d)
@@ -453,7 +453,7 @@ if __name__ == "__main__":
         skills.AUDIT_LOG = Path(data) / "script_audit.log"
         skills.RUNS_DIR = Path(data) / "script_runs"
         skills.STATS_FILE = Path(data) / "skill_stats.json"
-        tools.TASKS_FILE = Path(data) / "tasks.json"
+        tools.tasks.DB_PATH = Path(data) / "tasks.db"
         try:
             test_parse()
             test_scan_and_prompt()
@@ -470,7 +470,7 @@ if __name__ == "__main__":
             test_builder.run()
         finally:
             (docs.DOCS_DIR, skills.ALLOWLIST_FILE, skills.AUDIT_LOG, skills.RUNS_DIR,
-             skills.STATS_FILE, tools.TASKS_FILE) = real
+             skills.STATS_FILE, tools.tasks.DB_PATH) = real
     check("real desktop Skills folder untouched", _snapshot(REAL_SKILLS) == before)
     check("real allowlist, audit log, run logs, skill stats and tasks untouched",
           [p.stat().st_mtime_ns if p.exists() else None for p in real[1:]] == real_data)

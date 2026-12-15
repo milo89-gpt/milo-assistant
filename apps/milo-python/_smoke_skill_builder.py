@@ -308,43 +308,60 @@ def test_when_ordering() -> None:
 
 def test_learn_offer() -> None:
     print("== learn offer ==")
+    # Since #1 (PR #34) a close needs a result, and since #11 (PR #39) a task with
+    # VERIFY_MIN_STEPS or more done steps is held once for a look before it closes.
+    # The offer comes with the close that really closes it.
     real_remember = tools._remember_task
     tools._remember_task = lambda *a, **k: None
+
+    def close_set() -> str:
+        out = tools.dispatch("set_task", {"task": "", "result": "done"})
+        if "Before I call" in out:
+            out = tools.dispatch("set_task", {"task": "", "result": "done, and I looked"})
+        return out
+
+    def close_list(n: int) -> str:
+        out = tools.dispatch("clear_tasks", {"numbers": [n], "result": "done"})
+        if "Before I call" in out:
+            out = tools.dispatch("clear_tasks", {"numbers": [n], "result": "done, and I looked"})
+        return out
+
     try:
         tools.dispatch("set_task", {"task": "sort the receipts"})
         for i in range(tools.LEARN_MIN_STEPS):
             tools.dispatch("note_progress", {"step": f"step {i + 1}"})
-        out = tools.dispatch("set_task", {"task": ""})
+        out = close_set()
         check("a long task that closes with no skill offers to learn one",
               "whether to save it as a skill" in out and "step 6" in out, out)
         check("it says to write only on a yes", "only if they say yes" in out, out)
         tools.dispatch("set_task", {"task": "sort the receipts"})
         for i in range(tools.LEARN_MIN_STEPS):
             tools.dispatch("note_progress", {"step": f"again {i + 1}"})
-        check("asked once per task", "save it as a skill" not in tools.dispatch("set_task", {"task": ""}))
+        check("asked once per task", "save it as a skill" not in close_set())
 
         tools.dispatch("set_task", {"task": "short job"})
         for i in range(tools.LEARN_MIN_STEPS - 1):
             tools.dispatch("note_progress", {"step": f"s{i}"})
-        check("fewer steps: no offer", "skill" not in tools.dispatch("set_task", {"task": ""}))
+        check("fewer steps: no offer", "skill" not in close_set())
 
         tools.dispatch("set_task", {"task": "morning stuff"})
         tools.dispatch("read_skill", {"name": "adder"})
         for i in range(tools.LEARN_MIN_STEPS):
             tools.dispatch("note_progress", {"step": f"m{i}"})
-        check("a skill read for it: no offer", "skill" not in tools.dispatch("set_task", {"task": ""}))
+        check("a skill read for it: no offer", "skill" not in close_set())
 
         tools.dispatch("add_task", {"tasks": ["clean the inbox"]})
         for i in range(tools.LEARN_MIN_STEPS):
             tools.dispatch("note_progress", {"step": f"inbox {i}"})
-        out = tools.dispatch("clear_tasks", {"numbers": [1]})
+        out = close_list(1)
         check("a list task closed with clear_tasks offers too", "save it as a skill" in out, out)
         tools.dispatch("add_task", {"tasks": ["file the mail"]})
         tools.dispatch("read_skill", {"name": "adder"})
-        check("a list task remembers a skill was read", tools._load_tasks()[0].get("skill") is True)
+        check("a list task remembers a skill was read",
+              tools.skill_used_for(tools._load_tasks()[0]["id"]))
         for i in range(tools.LEARN_MIN_STEPS):
             tools.dispatch("note_progress", {"step": f"mail {i}"})
-        check("so it doesn't offer", "skill" not in tools.dispatch("clear_tasks", {"numbers": [1]}))
+        check("so it doesn't offer", "skill" not in close_list(1))
     finally:
         tools._remember_task = real_remember
 
@@ -409,7 +426,7 @@ def run() -> None:
 
 if __name__ == "__main__":
     real = (docs.DOCS_DIR, skills.ALLOWLIST_FILE, skills.AUDIT_LOG, skills.RUNS_DIR,
-            skills.STATS_FILE, tools.TASKS_FILE)
+            skills.STATS_FILE, tools.tasks.DB_PATH)
     real_skills = docs.DOCS_DIR.expanduser() / skills.SKILLS_REL
     snap = lambda p: sorted((str(f), f.stat().st_mtime_ns) for f in p.rglob("*")) if p.exists() else []
     before = snap(real_skills)
@@ -420,12 +437,12 @@ if __name__ == "__main__":
         skills.AUDIT_LOG = Path(data) / "script_audit.log"
         skills.RUNS_DIR = Path(data) / "script_runs"
         skills.STATS_FILE = Path(data) / "skill_stats.json"
-        tools.TASKS_FILE = Path(data) / "tasks.json"
+        tools.tasks.DB_PATH = Path(data) / "tasks.db"
         try:
             run()
         finally:
             (docs.DOCS_DIR, skills.ALLOWLIST_FILE, skills.AUDIT_LOG, skills.RUNS_DIR,
-             skills.STATS_FILE, tools.TASKS_FILE) = real
+             skills.STATS_FILE, tools.tasks.DB_PATH) = real
     check("real desktop Skills folder untouched", snap(real_skills) == before)
     check("real allowlist, audit log, run logs, skill stats and tasks untouched",
           [p.stat().st_mtime_ns if p.exists() else None for p in real[1:]] == real_data)

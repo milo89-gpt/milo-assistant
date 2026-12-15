@@ -257,7 +257,9 @@ check("a six-step task: the first close asks for one look",
       r.startswith("Not cleared. Before I call 'sort the invoices into folders' done, I take one look to check: "
                    "every invoice is in a month folder.") and tools.get_task() == "sort the invoices into folders", r)
 r = tools._tool_set_task({"task": "", "result": "sorted; listed the folders, all 12 months there"})
-check("the second close goes through", r == "Cleared. Nothing in progress." and tools.get_task() == "", r)
+# #4's (PR #40) learn offer may follow: six steps and no skill read for it.
+check("the second close goes through", r.split(" That took ")[0] == "Cleared. Nothing in progress."
+      and tools.get_task() == "", r)
 check("with his result as said", tasks.recent_done()[0]["result"] == "sorted; listed the folders, all 12 months there")
 
 tools._tool_set_task({"task": "rename two files"})
@@ -274,7 +276,8 @@ for i in range(5):
 tools.dispatch("send_email", {"to": "sam@example.com"})
 tools._tool_note_progress({"step": "emailed Sam"})   # bookkeeping after it doesn't hide the proof
 r = tools._tool_set_task({"task": "", "result": "Sam has the total"})
-check("last step a successful send_email: closes at once", r == "Cleared. Nothing in progress.", r)
+check("last step a successful send_email: closes at once",
+      r.split(" That took ")[0] == "Cleared. Nothing in progress.", r)   # #4's learn offer may follow
 check("the result says what was checked", tasks.recent_done()[0]["result"]
       == "Sam has the total Checked: Sent to sam@example.com.", tasks.recent_done()[0]["result"])
 
