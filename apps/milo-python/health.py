@@ -355,7 +355,7 @@ def _probe_mind() -> dict:
     Deliberately NOT routed through llm._post: that would honor Retry-After and
     sleep 2-8 s on a 429, blowing the budget for a health check.
     """
-    out: dict = {"model": llm.MODEL, "remote": llm._is_remote(llm.BASE_URL)}
+    out: dict = {"model": llm.MODEL, "remote": not llm._is_loopback(llm.BASE_URL)}
     t0 = time.perf_counter()
     try:
         r = requests.get(f"{llm.BASE_URL}/models", headers=llm._headers(),
@@ -409,7 +409,7 @@ def _probe_backup() -> dict:
     except requests.RequestException:
         up = False
     return {"state": OK if up else DEGRADED, "up": up,
-            "is_primary": not llm._is_remote(llm.BASE_URL)}
+            "is_primary": llm._is_loopback(llm.BASE_URL)}
 
 
 def _probe_audio() -> dict:

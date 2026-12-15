@@ -11,6 +11,13 @@ Configuration, all optional, read once at import:
     MILO_LLM_MODEL      default openai/gpt-oss-120b
     GROQ_API_KEY        required for any non-loopback BASE_URL except Wiro's
     WIRO_API_KEY        required when the model is on Wiro (llm.wiro.ai, via /model)
+    MILO_LLM_FALLBACK_URL / _MODEL       where a failed Groq turn goes (default the
+                        4B on 127.0.0.1:8080); point them at the home 30B instead
+    MILO_LLM_BACKGROUND_URL / _MODEL     the endpoint and model for background jobs
+                        (memory writer, meeting summaries). Unset = the chat model.
+
+Loopback and the home network (10.x, 172.16-31.x, 192.168.x, *.local) count as
+local: no API key and no Groq-only parameters.
 
 Values come from the real environment first, then from a git-ignored `.env` at
 the repo root. To go fully local again, point BASE_URL at the vendored
@@ -23,6 +30,7 @@ of the turn if Groq still fails.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import time
@@ -75,12 +83,24 @@ WIRO_API_KEY = os.environ.get("WIRO_API_KEY", "")
 # Local llama-server (start-llama-server.cmd) that answers when Groq fails.
 # Empty disables it. Only used when BASE_URL is remote.
 FALLBACK_BASE_URL = os.environ.get("MILO_LLM_FALLBACK_URL", "http://127.0.0.1:8080/v1")
+# The model id sent to the fallback. Empty keeps today's behaviour (the chat
+# model's id, which a one-model llama-server ignores).
+FALLBACK_MODEL = os.environ.get("MILO_LLM_FALLBACK_MODEL", "")
+# Background jobs (memory writer, meeting summaries) use these when set, so they
+# don't spend the conversation's Groq budget. Either alone is fine: a URL alone
+# keeps the chat model id, a model alone keeps the chat endpoint. Both empty =
+# background jobs use the chat model exactly as before.
+BACKGROUND_BASE_URL = os.environ.get("MILO_LLM_BACKGROUND_URL", "")
+BACKGROUND_MODEL = os.environ.get("MILO_LLM_BACKGROUND_MODEL", "")
 # Whether MODEL is a reasoning model that takes reasoning_* params. Groq 400s on
 # reasoning_format sent to a model that doesn't reason, so /model sets this per
 # model (models.py). True matches the default gpt-oss-120b.
 REASONING = True
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+# Substrings of a model id that mark a reasoning model (takes reasoning_*).
+# models.py uses the same list for live ids; here it decides the background model.
+REASONING_HINTS = ("gpt-oss", "qwen3", "r1")
 
 # Read timeout for the streaming call. Streaming means the server starts sending
 # almost immediately, so this bounds the gap *between* SSE chunks, not the whole
@@ -157,9 +177,32 @@ def probe(base_url: str, model: str, reasoning: bool,
     return None
 
 
+def _is_local_host(host: str) -> bool:
+    """Loopback or the home network: a private address (10.x, 172.16-31.x,
+    192.168.x, link-local, IPv6 ULA) or an mDNS ``*.local`` name.
+
+    Decided from the text alone, never by DNS: a lookup would stall the first
+    request and a hostile resolver could steer the decision. Any other name
+    (``milo-box``, ``example.com``) is remote.
+    """
+    host = host.lower().rstrip(".")
+    if host in _LOOPBACK_HOSTS or host.endswith(".local"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_private
+    except ValueError:
+        return False
+
+
 def _is_remote(base_url: str) -> bool:
-    """True if base_url points off-machine (i.e. needs auth + reasoning params)."""
-    return (urlparse(base_url).hostname or "") not in _LOOPBACK_HOSTS
+    """True if base_url is off the home network (i.e. needs auth + reasoning params)."""
+    return not _is_local_host(urlparse(base_url).hostname or "")
+
+
+def _is_loopback(base_url: str) -> bool:
+    """True if base_url is this machine. Anything else gets a short connect
+    timeout, so a home box that's switched off fails as fast as the internet."""
+    return (urlparse(base_url).hostname or "") in _LOOPBACK_HOSTS
 
 
 def configured(base_url: str | None = None) -> str | None:
@@ -194,10 +237,16 @@ def _key_for(base_url: str) -> str:
 def describe(base_url: str | None = None) -> str:
     """One-line summary of the active endpoint, for the startup banner."""
     base_url = base_url or BASE_URL
-    where = "remote" if _is_remote(base_url) else "local"
+    where = ("remote" if _is_remote(base_url)
+             else "local" if _is_loopback(base_url) else "home network")
     out = f"{MODEL} @ {base_url} ({where})"
     if _fallback_url():
         out += f", fallback: local @ {urlparse(FALLBACK_BASE_URL).netloc}"
+        if FALLBACK_MODEL:
+            out += f" ({FALLBACK_MODEL})"
+    bg = _background()
+    if bg:
+        out += f", background: {bg[1]} @ {urlparse(bg[0]).netloc}"
     return out
 
 
@@ -206,19 +255,44 @@ def _fallback_url() -> str:
     return FALLBACK_BASE_URL if FALLBACK_BASE_URL and _is_remote(BASE_URL) else ""
 
 
+def _background() -> tuple[str, str] | None:
+    """(base_url, model) for background jobs, or None to use the chat model.
+
+    Read at call time, like BASE_URL. None also when the setting names exactly
+    the chat model, so that case keeps the chat path's fallback.
+    """
+    if not (BACKGROUND_BASE_URL or BACKGROUND_MODEL):
+        return None
+    pick = (BACKGROUND_BASE_URL or BASE_URL, BACKGROUND_MODEL or MODEL)
+    return None if pick == (BASE_URL, MODEL) else pick
+
+
+def _warm_target() -> tuple[str, str]:
+    """(url, model) of the local server worth warming: the fallback, or the
+    chat endpoint itself when that is local (``/model local`` or ``local-30b``).
+    ("", "") when there's nothing local to warm."""
+    url = _fallback_url()
+    if url:
+        return url, FALLBACK_MODEL or MODEL
+    if not _is_remote(BASE_URL):
+        return BASE_URL, MODEL
+    return "", ""
+
+
 def warm_fallback(system: str, tools: list) -> None:
     """Prefill the local server's prompt cache with the system prompt + tools.
 
     Run on a daemon thread at startup. llama-server reuses the longest cached
-    prefix, so a later fallback turn only pays for what changed since. Not a
-    chat request, so it doesn't touch the counters. Never raises.
+    prefix, so a later fallback turn only pays for what changed since. Warms the
+    fallback, or the chat model itself when it is local (the 4B or the home
+    30B). Not a chat request, so it doesn't touch the counters. Never raises.
     """
-    url = _fallback_url()
+    url, model = _warm_target()
     if not url:
         return
     try:
         requests.post(f"{url}/chat/completions", json={
-            "model": MODEL, "tools": tools, "max_completion_tokens": 1,
+            "model": model, "tools": tools, "max_completion_tokens": 1,
             "messages": [{"role": "system", "content": system},
                          {"role": "user", "content": "hi"}],
         }, timeout=(CONNECT_TIMEOUT_S, 300)).raise_for_status()
@@ -250,7 +324,7 @@ def _headers(base_url: str | None = None) -> dict:
     return {"Authorization": f"Bearer {key}"}
 
 
-def _reasoning_params(base_url: str) -> dict:
+def _reasoning_params(base_url: str, reasoning: bool | None = None) -> dict:
     """Reasoning controls for the remote endpoint only.
 
     gpt-oss-120b is a reasoning model. `reasoning_format: "hidden"` keeps its
@@ -264,8 +338,13 @@ def _reasoning_params(base_url: str) -> dict:
     model (REASONING False), which Groq answers with a 400. Also skipped for
     Wiro, whose gateway takes `reasoning` only on models that support it and
     already streams reasoning in a separate `delta.reasoning` that we drop.
+
+    `reasoning` overrides REASONING for one request (the background model);
+    None means the chat model's flag.
     """
-    if not _is_remote(base_url) or not REASONING or _is_wiro(base_url):
+    if reasoning is None:
+        reasoning = REASONING
+    if not _is_remote(base_url) or not reasoning or _is_wiro(base_url):
         return {}
     return {"reasoning_effort": "low", "reasoning_format": "hidden"}
 
@@ -311,11 +390,13 @@ def _post(payload: dict, *, stream: bool = False,
             _fallback_turn = True
             who = "wiro" if _is_wiro(BASE_URL) else "groq"
             ui.warn(f"{who} failed ({_fail_reason(e)}) - answering locally this turn")
-    return _post_to(fallback, payload, stream=stream, timeout=timeout, attempts=1)
+    return _post_to(fallback, {**payload, "model": FALLBACK_MODEL} if FALLBACK_MODEL else payload,
+                    stream=stream, timeout=timeout, attempts=1)
 
 
 def _post_to(base_url: str, payload: dict, *, stream: bool, timeout: float,
-             attempts: int = RETRY_ATTEMPTS) -> requests.Response:
+             attempts: int = RETRY_ATTEMPTS,
+             reasoning: bool | None = None) -> requests.Response:
     """POST to one endpoint, retrying the statuses in RETRY_STATUSES.
 
     The retry lives entirely *before* the response body is read, which is what
@@ -332,8 +413,8 @@ def _post_to(base_url: str, payload: dict, *, stream: bool, timeout: float,
     `raise_for_status()`, so callers see the same requests.HTTPError as before.
     """
     url = f"{base_url}/chat/completions"
-    payload = {**payload, **_reasoning_params(base_url)}
-    if _is_remote(base_url):
+    payload = {**payload, **_reasoning_params(base_url, reasoning)}
+    if not _is_loopback(base_url):
         timeout = (CONNECT_TIMEOUT_S, timeout)
     for attempt in range(1, attempts + 1):
         # This is the single funnel for both request paths (stream_chat and
@@ -441,7 +522,7 @@ def stream_chat(messages, *, tools=None, tool_choice=None,
 
 def chat_once_json(messages, *,
                    max_tokens: int = 1024, temperature: float = 0.3,
-                   timeout: float = 60) -> dict:
+                   timeout: float = 60, background: bool = False) -> dict:
     """One-shot (non-streaming) chat completion forced to JSON-object output.
 
     Used by the memory writer and meeting summarizer to get structured output.
@@ -452,19 +533,39 @@ def chat_once_json(messages, *,
     the server sends nothing until the whole completion is done, so this bounds
     prefill + full generation. Callers with a large prompt (e.g. the meeting
     final summary rolling up every minute note) should pass a bigger value.
+
+    `background=True` (memory writer, meeting summaries) sends it to
+    MILO_LLM_BACKGROUND_URL / _MODEL when set. If that endpoint fails it says
+    so in one note and the job runs on the chat model as before, so a home box
+    that's switched off costs Groq tokens rather than a lost memory.
     """
-    payload = {
-        "model": MODEL,
-        "messages": messages,
-        "stream": False,
-        "temperature": temperature,
-        "max_completion_tokens": max_tokens,
-    }
-    # Wiro's models have no structured-output mode (400 unsupported_capability),
-    # so there the prompt alone asks for JSON and _extract_json copes with the rest.
-    if not _is_wiro(BASE_URL):
-        payload["response_format"] = {"type": "json_object"}
-    r = _post(payload, timeout=timeout)
+    def payload_for(base_url: str, model: str) -> dict:
+        payload = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+            "temperature": temperature,
+            "max_completion_tokens": max_tokens,
+        }
+        # Wiro's models have no structured-output mode (400 unsupported_capability),
+        # so there the prompt alone asks for JSON and _extract_json copes with the rest.
+        if not _is_wiro(base_url):
+            payload["response_format"] = {"type": "json_object"}
+        return payload
+
+    r = None
+    bg = _background() if background else None
+    if bg:
+        url, model = bg
+        try:
+            reasoning = (REASONING if model == MODEL
+                         else any(k in model.lower() for k in REASONING_HINTS))
+            r = _post_to(url, payload_for(url, model), stream=False, timeout=timeout,
+                         reasoning=reasoning)
+        except requests.RequestException as e:
+            ui.note(f"llm: background model failed ({_fail_reason(e)}) - using the chat model")
+    if r is None:
+        r = _post(payload_for(BASE_URL, MODEL), timeout=timeout)
     body = r.json()
     content = body["choices"][0]["message"]["content"]
     return _extract_json(content)
