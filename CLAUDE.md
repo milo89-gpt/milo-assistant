@@ -462,12 +462,16 @@ that changes behavior (speak before confirming, never guess an email, empty
 never clears, no delete). Leave out what the code enforces anyway. Schemas are
 built with the `_fn` / `_s` / `_i` / `_b` / `_a` helpers.
 
-⚠️ **`save_memory` still has a prompt-only confirm gate, and it doesn't hold.**
-In an A/B on `gpt-oss-20b`, both the old and trimmed wording called
+**`save_memory` has no confirm gate (#16).** It had a prompt-only one that
+didn't hold: in an A/B on `gpt-oss-20b`, both the old and trimmed wording called
 `save_memory` with `confirmed=true` on the first call, with nothing said aloud.
 `send_email` and `create_doc` had the same problem. On 2026-10-09 the user
 decided Milo generally does the right thing, so both now take a loose
-`confirmed` flag with no code gate. `save_memory` is still unfixed.
+`confirmed` flag with no code gate. `save_memory` went further and dropped the
+flag: the sleep-time writer saves without asking anyway, and a real two-call
+gate would cost a step on every save and fail in quiet sessions. It saves on the
+first call, ignores a stale `confirmed`, and its result tells Milo to say what
+he remembered in one sentence, after the fact.
 
 **Tool-call announcements** (`loop.py`): pure trust-builders, not LLM turns.
 Before each `tools.dispatch(...)`, the loop plays pre-rendered TTS so his friend
@@ -498,7 +502,7 @@ buffer that fails to render is silently skipped at play time.
 | `recall(query)` | Top-3 RAG query against the Chroma cold tier; bumps each hit's score by `RECALL_BUMP` (+0.05) — auto-promotes to hot if score crosses 0.75. Replaces the old regex `RECALL_TRIGGER_RE` path. |
 | `check_time()` | Local strftime. Windows uses `%#d`/`%#I` for no-zero-pad. |
 | `check_health()` | Milo's own vitals: CPU/RAM/disk, per-server resident size, network, and the live state of chat, STT, TTS, and memory, plus this session's error counts. Read-only, no confirm gate. Returns a nine-line report he's told to read out in full. See [Self-awareness](#self-awareness-check_health). |
-| `save_memory({learnings, instructions, topics, score, confirmed})` | **Two-turn flow.** Model must call once with `confirmed=false` (returns a reminder to say out loud what it's about to remember), then again with `confirmed=true`. Routes through `memory_writer.store_summary`, same auto-promote rule. Memories are Milo's own first-person recollections; the system prompt tells him to say it aloud first. |
+| `save_memory({learnings, instructions, topics, score})` | **No confirm gate**: saves on the first call; a `confirmed` sent anyway is ignored. The result tells Milo to say in one sentence what he just remembered, after the fact. Empty learnings and instructions store nothing. Routes through `memory_writer.store_summary`, same auto-promote rule. Memories are Milo's own first-person recollections. Smoke: `_smoke_writer.py --offline` (temp dir, faked embed). |
 | `web_search(query, num_results=5)` | DuckDuckGo HTML scrape (`html.duckduckgo.com/html/`). Unwraps `/l/?uddg=…` redirect links. The schema description still says "Google" — leftover from when we used Google's no-JS path (broken by a JS interstitial). The model is instructed never to read URLs aloud and to summarize sources by name (e.g. "Wikipedia, the BBC"). |
 | `send_email({to, subject, body, confirmed})` | **Loose gate: the `confirmed` flag alone decides**, no code gate. The prompt has Milo say who it's going to and the gist aloud first, and says he needn't read the whole message. Sends from Milo's own inbox via the Gmail API (`mail.send`). Sending is irreversible, so the spoken gist stays. Optional `attachments`: paths in the documents folder, found by `docs.find_file` (a bare name or a missing extension is searched for across the folder, and one match is used; a full path into the folder is accepted). Every attachment is checked **before** the confirm step and before sending, and one bad path sends nothing: the result lists every problem with its fix (pick between several matches, a close spelling, Gmail-blocked types like `.exe`, a file open elsewhere, over `MAX_ATTACH_BYTES` 18 MB, or more than `MAX_ATTACHMENTS` 10). With attachments the message goes as a media upload (Gmail's 25 MB ceiling), and a Gmail refusal comes back as one sentence. Smoke: `_smoke_attach.py` (offline). |
 | `read_email(count=5, unread_only=false)` | Most recent inbox messages via `mail.fetch_recent`. Returns a short numbered list (sender name + subject + snippet); addresses are never spoken aloud. |
@@ -1867,8 +1871,8 @@ intentionally a separate file.
   checks all three. The prompt doesn't list tools: add a line to
   `SYSTEM_PROMPT` only for behavior the schema can't carry.
 - **`SYSTEM_PROMPT` (rewritten 2026-10-19)** is first person and in short
-  sections: who I am, how I talk, before I act (one confirm rule for all six
-  writers), tasks, what I can't do, email and contacts, files, skills,
+  sections: who I am, how I talk, before I act (one confirm rule for all five
+  writers; `save_memory` left the list in #16), tasks, what I can't do, email and contacts, files, skills,
   web_search, check_health. ~3.0k chars, down from 7.2k: the 30-tool list
   repeated the schemas and is gone, and `pbi_mcp`'s id rules moved into its
   schema. The memory block header is "Things I remember:" to match.
