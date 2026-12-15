@@ -472,6 +472,16 @@ def take_answer(said: str) -> str:
     return ""
 
 
+def answer_question(task_id: int, text: str) -> bool:
+    """Answer a task's open question from elsewhere (his friend's reply to a #7
+    "needs you" email). False when it had none."""
+    try:
+        return tasks.answer(task_id, " ".join((text or "").split())[:MAX_QUESTION_CHARS])
+    except (sqlite3.Error, OSError) as e:   # called from the loop, not dispatch
+        ui.warn(f"answer not saved: {e}")
+        return False
+
+
 def question_to_raise() -> tuple[int, str] | None:
     """The oldest question for my friend not yet asked aloud this session: his
     first line when his friend next speaks. Marks it asked."""
