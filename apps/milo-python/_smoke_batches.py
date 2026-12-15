@@ -508,9 +508,13 @@ print("== long job keeps early facts (#5) ==")
 summary_calls: list[list[dict]] = []
 
 
+summary_kw: list[dict] = []
+
+
 def fake_facts(messages, **kw):
     """Stands in for the summary request: pulls 'customer NNNN' out of the steps."""
     summary_calls.append([dict(m) for m in messages])
+    summary_kw.append(kw)
     text = " ".join(m["content"] for m in messages)
     return {"facts": [f"The customer's id is {n}" for n in re.findall(r"customer (\d+)", text)][:1]}
 
@@ -547,6 +551,8 @@ check("summary is small: no system prompt, no tools",
       summary_calls and all(len(c) == 1 and c[0]["role"] == "user" for c in summary_calls),
       summary_calls[:1])
 check("summary only at round boundaries", 0 < len(summary_calls) < B, len(summary_calls))
+check("summary goes to the background model (#20)",
+      summary_kw and all(k.get("background") is True for k in summary_kw), summary_kw[:1])
 check("full job ran", len(dispatched) == B * N, len(dispatched))
 check("facts never reach _history",
       all("customer's id" not in (m["content"] + m.get("trail", "")) for m in loop._history))

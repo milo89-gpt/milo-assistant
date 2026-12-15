@@ -37,10 +37,10 @@ def fake_stream_chat(messages, tools=None, max_tokens=512):
     yield {"type": "finish", "reason": "stop"}
 
 
-def fake_summary(messages, *, max_tokens=1024, temperature=0.3, timeout=60):
+def fake_summary(messages, *, max_tokens=1024, temperature=0.3, timeout=60, background=False):
     """Keeps the old note's lines and adds one for each name or long number in
     the talk: a stand-in for the model that's told to keep them."""
-    summaries.append({"messages": messages, "max_tokens": max_tokens})
+    summaries.append({"messages": messages, "max_tokens": max_tokens, "background": background})
     prompt = messages[-1]["content"]
     note_part = prompt.split("My note so far:\n", 1)[1].split("\n\nThe older part", 1)[0]
     talk = prompt.split("fold into the note:\n", 1)[1].split("\n\nRewrite", 1)[0]
@@ -144,6 +144,7 @@ s0 = summaries[0]
 check("summary is one small request, no system prompt",
       [m["role"] for m in s0["messages"]] == ["user"]
       and s0["max_tokens"] == loop.HISTORY_NOTE_MAX_TOKENS, s0)
+check("summary goes to the background model (#20)", s0.get("background") is True, s0)
 check("_history itself unbounded", len(loop._history) == 60, len(loop._history))
 
 print("== a fold lands only at a turn's start ==")

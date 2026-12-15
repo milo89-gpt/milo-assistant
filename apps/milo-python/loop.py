@@ -868,9 +868,11 @@ def _summarize_history(note: list[str], old: list[str]) -> list[str]:
     exchanges folded in. Raises on any failure; compress_old falls back."""
     prompt = HISTORY_NOTE_PROMPT.format(note="\n".join(note) or "(nothing yet)",
                                         talk="\n".join(old), n=HISTORY_NOTE_LINES)
-    # background=True (#20, PR #31) goes here once that's in this branch's base.
+    # background=True (#20): the home model when one is set, so the fold spends
+    # none of Groq's per-minute tokens; chat_once_json falls back to the chat model.
     obj = chat_once_json([{"role": "user", "content": prompt}],
-                         max_tokens=HISTORY_NOTE_MAX_TOKENS, timeout=HISTORY_NOTE_TIMEOUT_S)
+                         max_tokens=HISTORY_NOTE_MAX_TOKENS, timeout=HISTORY_NOTE_TIMEOUT_S,
+                         background=True)
     lines = obj.get("note") if isinstance(obj, dict) else None
     if not isinstance(lines, list) or not any(isinstance(x, str) and x.strip() for x in lines):
         raise ValueError("no note in the reply")
@@ -1448,8 +1450,10 @@ def _summarize_steps(steps: list[str]) -> list[str]:
     limit). Raises on any failure; compress_old falls back."""
     prompt = TASK_FACTS_PROMPT.format(task=tools.get_task() or "(none set)",
                                       steps="\n".join(steps), n=TASK_FACTS_PER_SUMMARY)
+    # background=True (#20): off Groq's per-minute window, which the job itself needs.
     obj = chat_once_json([{"role": "user", "content": prompt}],
-                         max_tokens=TASK_FACTS_MAX_TOKENS, timeout=TASK_FACTS_TIMEOUT_S)
+                         max_tokens=TASK_FACTS_MAX_TOKENS, timeout=TASK_FACTS_TIMEOUT_S,
+                         background=True)
     facts = obj.get("facts") if isinstance(obj, dict) else None
     if not isinstance(facts, list):
         raise ValueError("no facts list in the reply")
