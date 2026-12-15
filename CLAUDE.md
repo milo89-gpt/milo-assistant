@@ -1715,11 +1715,9 @@ something with more decimals, widen the rounding to match.
    redirected), and covers the demote score and daily decay.
 4. **Phase 4 — RAG recall on demand**: now done as the `recall` *tool* rather
    than a regex trigger. Top-3 over hot + cold, +0.05 bump per cold hit,
-   auto-promote ≥ 0.75. Always-top-3 (no similarity floor). Smoke `_smoke_phase4.py`.
-   ⚠️ **This smoke currently fails** (pre-existing): it drives
-   `loop._recall_for_turn`, which was **deleted** in the move to the `recall` tool —
-   only a comment in `tools.py:274` still references it. To fix, rewrite it against
-   `tools.dispatch("recall", ...)`.
+   auto-promote ≥ 0.75. Always-top-3 (no similarity floor). Smoke `_smoke_phase4.py`:
+   drives `tools.dispatch("recall", ...)` in a temp dir with a fake bag-of-words
+   embed, so it runs offline (`MILO_SMOKE_REAL_EMBED=1` uses the server on 8081).
 
 **Scoring rubric** (used by `memory_writer.SUMMARY_SYSTEM_PROMPT` and the
 `save_memory` tool schema). Since `NEW_MEMORY_FLOOR` landed, score sets **how long
