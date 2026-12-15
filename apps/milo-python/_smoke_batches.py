@@ -2,7 +2,7 @@
 
 Fakes the LLM stream, TTS, announcements, and tool dispatch, so there's no
 network, no audio, and no tool actually runs (set_task excepted - it only
-touches tools._task).
+touches the task store, redirected to a temp dir).
 """
 from __future__ import annotations
 
@@ -102,6 +102,7 @@ def reset(task: str = "") -> None:
     dispatched.clear()
     new_turns[0] = 0
     loop._history.clear()
+    fresh_list()   # tasks persist now, so each case starts from an empty store
     tools.set_task_text(task)
     loop.keys.interrupt.clear()
     loop._resumes, loop._resume_blocked = 0, False
@@ -179,7 +180,7 @@ reset()
 print("== cleared mid-run ==")
 reset("a job")
 round2_first = N + 1
-script[0] = lambda i, offered: (("set_task", {"task": ""}) if i == round2_first
+script[0] = lambda i, offered: (("set_task", {"task": "", "result": "job done"}) if i == round2_first
                                 else ("check_time", {}))
 loop._reply("do the job")
 check("stops after round 2", len(calls) == 2 * (N + 1) and new_turns[0] == 1,
@@ -204,7 +205,10 @@ for word in ("cleared", "Cleared.", "(cleared)", "done", "None", "task complete"
     tools.set_task_text("a job")
     check(f"{word!r} clears", tools.set_task_text(word) == "" and tools.get_task() == "")
 check("a real task stays", tools.set_task_text("clearing out the desktop") == "clearing out the desktop")
-check("tool reply says cleared", tools._tool_set_task({"task": "cleared"}) == "Cleared. Nothing in progress.")
+check("the tool won't clear without a result", tools._tool_set_task({"task": "cleared"}).startswith("Not cleared.")
+      and tools.get_task() == "clearing out the desktop")
+check("tool reply says cleared", tools._tool_set_task({"task": "cleared", "result": "desktop tidy"})
+      == "Cleared. Nothing in progress.")
 
 print("== _can_resume ==")
 check("task resumes", loop._can_resume("x", 0, False))
@@ -247,7 +251,11 @@ print("== resume with no progress stops resuming ==")
 reset("a long job")
 script[0] = lambda i, offered: None   # just talks
 loop._resume_task()
-check("blocked", loop._resume_blocked)
+check("a strike, not stopped yet", not loop._resume_blocked and listed()[0]["fails"] == 1)
+for _ in range(tools.TASK_MAX_FAILS - 1):
+    loop._resume_task()
+check("blocked", loop._resume_blocked and listed()[0]["blocked"] and tools.get_task() == "")
+check("with the reason", listed()[0]["blocked_reason"] == "no progress", listed()[0]["blocked_reason"])
 
 print("== Space stops resuming ==")
 reset("a long job")
@@ -257,26 +265,36 @@ check("blocked after interrupt", loop._resume_blocked)
 
 print("== task list ==")
 reset()
-fresh_list()
 check("add in order", tools._tool_add_task({"tasks": ["first", "second", "third"]}).endswith("first"))
 check("first is current", tools.get_task() == "first")
-check("listed", tools.tasks_line() == "My task list: 1. first; 2. second; 3. third.", tools.tasks_line())
-check("set_task can't shadow the list", tools._tool_set_task({"task": "first"}).startswith("I'm on task 1")
-      and tools._task == "" and tools.get_task() == "first")
-tools.set_task_text("side job")   # loop code (mail restore) still can
-check("clearing set_task falls back to list", tools.set_task_text("") == "" and tools.get_task() == "first")
+check("listed", tools.tasks_line() == "My task list: 1. (current); 2. second; 3. third.", tools.tasks_line())
+check("set_task on the same job doesn't add one", tools._tool_set_task({"task": "first"}) == "Noted: first"
+      and len(listed()) == 3)
+check("set_task on a new job puts it in front", tools._tool_set_task({"task": "side job"}) == "Noted: side job"
+      and tools.get_task() == "side job" and [t["text"] for t in listed()] == ["side job", "first", "second", "third"])
+check("the list waits behind it", tools.tasks_line() == "My task list: 1. (current); 2. first; 3. second; 4. third.",
+      tools.tasks_line())
+check("set_task rewords its own task", tools.set_task_text("side job, done properly") == "side job, done properly"
+      and len(listed()) == 4)
+check("clearing set_task falls back to the list", tools.set_task_text("") == "" and tools.get_task() == "first")
 tools.set_task_text("ad hoc")
 tools._tool_add_task({"tasks": []})
-check("empty add keeps set_task", tools.drop_task() == "ad hoc")
-check("empty set_task doesn't clear a list task", "clear_tasks with [1]" in tools._tool_set_task({"task": ""})
+check("empty add keeps set_task", tools.get_task() == "ad hoc")
+check("empty set_task without a result clears nothing", tools._tool_set_task({"task": ""}).startswith("Not cleared")
+      and tools.get_task() == "ad hoc")
+check("with one it does", tools._tool_set_task({"task": "", "result": "done ad hoc"}) == "Cleared. Next up: first"
       and tools.get_task() == "first")
 check("empty clear_tasks clears nothing", tools._tool_clear_tasks({"numbers": []}).startswith("Say which")
       and len(listed()) == 3)
 check("out-of-range clears nothing", tools._tool_clear_tasks({"numbers": [7]}).startswith("Say which"))
-check("clear_tasks by number finishes it", tools._tool_clear_tasks({"numbers": [1]}) == "Cleared 1. 2 left."
-      and tools.get_task() == "second")
+check("clear_tasks without a result clears nothing", tools._tool_clear_tasks({"numbers": [1]}).startswith("Nothing cleared")
+      and len(listed()) == 3)
+check("clear_tasks by number finishes it", tools._tool_clear_tasks({"numbers": [1], "result": "first done"})
+      == "Cleared 1. 2 left." and tools.get_task() == "second")
 check("saved", [r[0] for r in __import__("sqlite3").connect(str(tasks.DB_PATH)).execute(
     "SELECT text FROM tasks WHERE status <> 'done' ORDER BY position")] == ["second", "third"])
+check("result kept on the done task", [r[0] for r in __import__("sqlite3").connect(str(tasks.DB_PATH)).execute(
+    "SELECT result FROM tasks WHERE text = 'first'")] == ["first done"])
 reopen()
 check("reloads from disk", tools.get_task() == "second")
 check("can't block by hand", "block_task" not in tools._HANDLERS)
@@ -285,17 +303,23 @@ print("== stuck resumes block a task ==")
 script[0] = lambda i, offered: None   # just talks: no progress
 for n in range(1, tools.TASK_MAX_FAILS + 1):
     loop._resumes, loop._resume_blocked = 0, False
+    if n == tools.TASK_MAX_FAILS:   # a tool failed before the last strike (dispatch is faked here)
+        tools._last_error = "check_files failed: DocsError: outside my documents folder"
     loop._resume_task()
     if n < tools.TASK_MAX_FAILS:
         check(f"strike {n} keeps him working, not blocked",
               not loop._resume_blocked and loop._resumes == 0
               and tools.get_task() == "second" and listed()[0]["fails"] == n)
 check("blocked on the last strike", listed()[0]["blocked"])
+check("the reason is what failed", listed()[0]["blocked_reason"].startswith("check_files failed"),
+      listed()[0]["blocked_reason"])
 check("moves on to the next", tools.get_task() == "third" and not loop._resume_blocked
       and loop._resumes == 0)
 check("blocked shows in the list", "1. second (blocked)" in tools.tasks_line(), tools.tasks_line())
-check("unblock", tools._tool_unblock_task({"number": 1}) == "Unblocked: second")
-check("unblocked is current again", tools.get_task() == "second" and listed()[0]["fails"] == 0)
+check("unblock shows why", tools._tool_unblock_task({"number": 1})
+      == "Unblocked: second. It was blocked by: check_files failed: DocsError: outside my documents folder.")
+check("unblocked is current again", tools.get_task() == "second" and listed()[0]["fails"] == 0
+      and listed()[0]["blocked_reason"] == "")
 check("unblock a non-blocked", "isn't blocked" in tools._tool_unblock_task({"number": 2}))
 check("unblock out of range", tools._tool_unblock_task({"number": 9}).startswith("No task"))
 
@@ -308,35 +332,54 @@ check("no strike", listed()[0]["fails"] == 0)
 on_dispatch[0] = lambda name: None
 loop.keys.interrupt.clear()
 
-print("== a set_task task isn't struck, and still stops ==")
-tools.set_task_text("ad hoc job")   # shadows the list, as the mail turn's does
+print("== a set_task task is struck like any other ==")
+tools.set_task_text("ad hoc job")
 script[0] = lambda i, offered: None
 loop._resumes, loop._resume_blocked = 0, False
 loop._resume_task()
-check("no strike on the list", all(t["fails"] == 0 for t in listed()) and loop._resume_blocked)
+check("strike on it, not on the list behind it", listed()[0]["text"] == "ad hoc job" and listed()[0]["fails"] == 1
+      and all(t["fails"] == 0 for t in listed()[1:]))
 tools.set_task_text("")
-check("add_task replaces a set_task task", tools.set_task_text("ad hoc") and
-      tools._tool_add_task({"tasks": ["fourth"]}) and tools._task == "" and tools.get_task() == "second")
+check("add_task leaves the current task current", tools.set_task_text("ad hoc") and
+      tools._tool_add_task({"tasks": ["fourth"]}) == "Added 1. Working on: ad hoc"
+      and [t["text"] for t in listed()][-1] == "fourth")
 tasks.finish([listed()[-1]["id"]])   # take "fourth" back off
+tools.set_task_text("")
 
-print("== mail turn hides the list ==")
-tools.pause_list(True)
-check("hidden", tools.get_task() == "" and tools.tasks_line() != "")
+print("== a resume turn's new task is Milo's own ==")
+with tools.task_origin("milo"):
+    tools._tool_add_task({"tasks": ["mine"]})
+check("origin milo", listed()[-1]["origin"] == "milo" and listed()[0]["origin"] == "friend")
+tasks.finish([listed()[-1]["id"]])
+
+print("== mail turn parks the list ==")
+token = tools.park_tasks("email from Will")
+check("parked", tools.get_task() == "" and tools.tasks_line() != "")
 check("set_task works as before", tools._tool_set_task({"task": "reply to Will"}) == "Noted: reply to Will")
+check("the email task is the sender's", listed()[0]["origin"] == "email from Will")
 check("clearing doesn't touch the list", tools.set_task_text("") == "" and len(listed()) == 2)
-tools.pause_list(False)
+tools.unpark_tasks(token)
 check("back", tools.get_task() == "second")
+token = tools.park_tasks("email from Will")
+tools._tool_set_task({"task": "find the invoice and reply to Will"})
+tools.unpark_tasks(token)
+check("an unfinished email task stays current", tools.get_task() == "find the invoice and reply to Will"
+      and [t["text"] for t in listed()][1:] == ["second", "third"])
+tools._tool_set_task({"task": "", "result": "sent Will the total"})
+check("then the friend's is back", tools.get_task() == "second")
 
 print("== clear_tasks ==")
-check("by number", tools._tool_clear_tasks({"numbers": [2]}) == "Cleared 1. 1 left.")
-check("last one", tools._tool_clear_tasks({"numbers": [1]}) == "Cleared 1. 0 left." and tools.get_task() == "")
+check("by number", tools._tool_clear_tasks({"numbers": [2], "result": "done"}) == "Cleared 1. 1 left.")
+check("last one", tools._tool_clear_tasks({"numbers": [1], "result": "done"}) == "Cleared 1. 0 left."
+      and tools.get_task() == "")
 
-print("== sleep keeps the list ==")
+print("== sleep keeps the task ==")
 tools._tool_add_task({"tasks": ["keep me"]})
 tools.set_task_text("ad hoc")
 loop._history.clear()
 loop._on_sleep_or_exit()
-check("set_task dropped, list kept", tools._task == "" and tools.get_task() == "keep me")
+check("set_task task kept, list kept", tools.get_task() == "ad hoc"
+      and [t["text"] for t in listed()] == ["ad hoc", "keep me"])
 fresh_list()
 
 print("== progress notes ==")
@@ -348,28 +391,31 @@ tools._tool_note_progress({"step": "sent to Ann"})   # a repeat isn't stored twi
 tools._tool_note_progress({"step": "sent to Bob"})
 check("shown in the prompt", tools.progress_line() == "Done so far: sent to Ann; sent to Bob."
       and "Done so far: sent to Ann; sent to Bob." in loop._system_message(), tools.progress_line())
+check("working", listed()[0]["status"] == "working")
 reopen()
 check("saved with the list", tools.progress_line() == "Done so far: sent to Ann; sent to Bob.")
-tools._tool_clear_tasks({"numbers": [1]})
+tools._tool_clear_tasks({"numbers": [1], "result": "all three emailed"})
 check("next task starts clean", tools.get_task() == "tidy desktop" and tools.progress_line() == "")
 fresh_list()
 tools.set_task_text("a job")
 tools._tool_note_progress({"step": "made folder"})
 check("set_task task notes", tools.progress_line() == "Done so far: made folder.")
-prev = tools.drop_task()   # the mail turn
-tools.set_task_text(prev)
-check("mail restore keeps notes", tools.progress_line() == "Done so far: made folder.")
+token = tools.park_tasks("email from Ann")   # the mail turn
+tools.unpark_tasks(token)
+check("mail park keeps notes", tools.progress_line() == "Done so far: made folder.")
 for i in range(tools.MAX_NOTES + 5):
     tools._tool_note_progress({"step": f"s{i}"})
-check("capped, newest kept", len(tools._set_notes["a job"]) == tools.MAX_NOTES
-      and tools._set_notes["a job"][-1] == f"s{tools.MAX_NOTES + 4}")
+done = listed()[0]["done"]
+check("capped, newest kept", len(done) == tools.MAX_NOTES and done[-1] == f"s{tools.MAX_NOTES + 4}")
 tools.set_task_text("")
-check("clearing drops notes", "a job" not in tools._set_notes)
+check("clearing closes it, steps go with it", tools.get_task() == "" and tools.progress_line() == "")
 tools.set_task_text("a job")
 check("same task again starts clean", tools.progress_line() == "")
 tools._tool_note_progress({"step": "y"})
 loop._on_sleep_or_exit()
-check("sleep forgets", tools._set_notes == {})
+check("sleep keeps the steps", tools.progress_line() == "Done so far: y.")
+check("done when shows with them", tools.set_task_text("a job", "the folder exists")
+      and tools.progress_line() == "Done when: the folder exists. Done so far: y.", tools.progress_line())
 
 reset()
 print("all OK")
