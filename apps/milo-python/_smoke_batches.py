@@ -146,7 +146,66 @@ print("== rebuilt list ==")
 r2 = calls[tc[0] + 1]["messages"]
 check("small list", len(r2) == 1 + 1 + 2, len(r2))   # system + transcript + note + nudge
 check("carries the log", "What I did so far" in r2[-2]["content"], r2[-2])
-check("ends with continue nudge", r2[-1]["content"] == loop.CONTINUE_NUDGE)
+# Round 2 of a job with no plan also asks for one (#10); every later round is the
+# continue nudge alone.
+check("ends with continue nudge (+ the plan nudge, round 2 only)",
+      r2[-1]["content"] == loop.CONTINUE_NUDGE + " " + loop.PLAN_NUDGE, r2[-1]["content"])
+r3 = calls[tc[1] + 1]["messages"]
+check("round 3 ends with the continue nudge alone", r3[-1]["content"] == loop.CONTINUE_NUDGE)
+
+print("== plan first: the round-2 nudge, exactly once ==")
+first_of = [(r - 1) * (N + 1) for r in range(1, B + 1)]   # each round's first request
+has_nudge = [any(loop.PLAN_NUDGE in str(m.get("content")) for m in calls[i]["messages"])
+             for i in first_of]
+check("round 2 carries it, no other round does", has_nudge == [False, True] + [False] * (B - 2), has_nudge)
+check("no plan_task needed: the job ran every round anyway", len(dispatched) == B * N)
+calls.clear()
+loop._reply("check the time some more")   # same task, still no plan: the flag holds
+check("not asked again on the same task", not any(loop.PLAN_NUDGE in str(m.get("content"))
+                                                 for c in calls for m in c["messages"]))
+
+print("== a quick request never sees the plan nudge ==")
+reset("a quick job")
+script[0] = lambda i, offered: ("check_time", {}) if i < 2 else None
+loop._reply("what time is it, twice")
+check("one round, no nudge", len(calls) == 3 and not any(
+    loop.PLAN_NUDGE in str(m.get("content")) for c in calls for m in c["messages"]))
+
+print("== a planned job isn't nudged; the check-in says where the plan is ==")
+reset("sort the invoices")
+tools._tool_plan_task({"steps": ["find the October invoices", "total them", "email Sam"]})
+tools._tool_note_progress({"step": "1"})
+script[0] = lambda i, offered: ("check_time", {}) if i < N + 2 else None
+loop._reply("sort the invoices")
+check("into round 2", new_turns[0] == 1, new_turns[0])
+check("no plan nudge", not any(loop.PLAN_NUDGE in str(m.get("content")) for c in calls for m in c["messages"]))
+tc = text_calls()
+check("check-in carries the count", calls[tc[0]]["messages"][-1]["content"]
+      == loop.BATCH_CHECKIN_NUDGE + " (My plan: 1 of 3 steps done.)", calls[tc[0]]["messages"][-1]["content"])
+check("prompt shows the next step, not the list",
+      "Plan: 1 of 3 done. Next: step 2, total them." in calls[0]["messages"][0]["content"]
+      and "email Sam" not in calls[0]["messages"][0]["content"])
+
+print("== a step that fails twice says so ==")
+reset("sort the invoices")
+tools._tool_plan_task({"steps": ["find the October invoices", "total them"]})
+dispatch_result[0] = "Tool 'check_time' failed: boom"
+script[0] = lambda i, offered: ("check_time", {}) if i < 2 else None
+loop._reply("sort the invoices")
+tool_msgs = [m["content"] for m in calls[2]["messages"] if m["role"] == "tool"]
+check("first failure: no warning", "failed 2 times" not in tool_msgs[0], tool_msgs)
+check("second failure: change the plan or ask", tool_msgs[1].endswith(
+    "(Step 1 of my plan has failed 2 times. I don't try it again the same way: I change the plan "
+    "with plan_task, or ask my friend.)"), tool_msgs[1])
+first = len(calls)
+script[0] = lambda i, offered: None
+loop._resume_task()
+check("the resume nudge says it too", calls[first]["messages"][-1]["content"]
+      == loop.CONTINUE_NUDGE + " " + tools.stuck_line() and "Step 1" in tools.stuck_line(),
+      calls[first]["messages"][-1]["content"])
+tools._tool_plan_task({"steps": ["look in the Archive folder instead", "total them"]})
+check("a new plan starts the count over", tools.stuck_line() == "")
+dispatch_result[0] = "ok"
 
 print("== no task -> one round ==")
 reset()

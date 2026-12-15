@@ -195,6 +195,66 @@ for n in range(tools.TASK_MAX_FAILS):
     tools.fail_task("back up photos")
 check("no tool error: 'no progress'", tasks.listed()[0]["blocked_reason"] == "no progress")
 
+print("== plan first ==")
+redirect()
+check("no task, no plan", tools._tool_plan_task({"steps": ["a"]}).startswith("No task in progress"))
+tools._tool_set_task({"task": "pay the October invoices"})
+check("too many steps refused", tools._tool_plan_task({"steps": [f"s{i}" for i in range(tools.PLAN_MAX_STEPS + 1)]})
+      .startswith("No plan saved") and not tasks.listed()[0]["steps"])
+check("empty plan refused", tools._tool_plan_task({"steps": [" ", ""]}).startswith("No plan saved"))
+plan = ["find the October invoices", "total them", "check the total against the bank",
+        "write the summary", "email the summary to Sam", "file the invoices"]
+r = tools._tool_plan_task({"steps": plan})
+check("planned", r == "Planned. Plan: 0 of 6 done. Next: step 1, find the October invoices.", r)
+check("stored in order, unticked", [(s["text"], s["done"], s["planned"]) for s in tasks.listed()[0]["steps"]]
+      == [(t, 0, 1) for t in plan])
+check("prompt: count and next step only", tools.progress_line()
+      == "Plan: 0 of 6 done. Next: step 1, find the October invoices." and "file the invoices" not in loop._system_message())
+r = tools._tool_note_progress({"step": "1"})
+check("tick by number", r == "Ticked step 1. Plan: 1 of 6 done. Next: step 2, total them.", r)
+r = tools._tool_note_progress({"step": "totalled the invoices: 4,210 dollars"})
+check("tick by most of the words: Next moves to step 3", r.startswith("Ticked step 2.")
+      and tools.progress_line() == "Plan: 2 of 6 done. Next: step 3, check the total against the bank.", r)
+check("a tick by 'step 2' again says so, doesn't fail", tools._tool_note_progress({"step": "step 2"})
+      .startswith("Already ticked step 2"))
+r = tools._tool_note_progress({"step": "called the bank about a fee"})
+check("no match: kept as a note, outside the plan", r.startswith("Noted, outside the plan.")
+      and tools.progress_line().endswith("Next: step 3, check the total against the bank. "
+                                         "Done so far: called the bank about a fee."), tools.progress_line())
+check("out-of-range number: says so, stores nothing, never an error", tools._tool_note_progress({"step": "9"})
+      .startswith("Nothing ticked: my plan has steps 1 to 6."))
+r = tools._tool_plan_task({"steps": ["ask Sam for the bank statement", "check the total against it",
+                                     "email the summary to Sam"]})
+check("replan keeps the two done steps", r == "Replanned. Plan: 2 of 5 done. Next: step 3, ask Sam for the bank statement.", r)
+check("done steps and notes untouched", [s["text"] for s in tasks.listed()[0]["steps"] if s["done"]]
+      == ["find the October invoices", "total them", "called the bank about a fee"])
+report = tools.tasks_report()
+check("/tasks prints the plan", "[x] 1. find the October invoices" in report
+      and "[ ] 3. ask Sam for the bank statement" in report, report)
+check("/tasks runs", loop._slash_command("/tasks") is None)
+for k in (3, 4, 5):
+    tools._tool_note_progress({"step": str(k)})
+check("all done", tools.progress_line().startswith("Plan: all 5 steps done."), tools.progress_line())
+check("a closed plan closes without a reason", tools._tool_set_task({"task": "", "result": "paid"})
+      .startswith("Cleared"))
+
+print("== a store from before plans gets the new columns ==")
+d = redirect()
+with sqlite3.connect(str(tasks.DB_PATH)) as c:
+    c.executescript("""
+        CREATE TABLE tasks (id INTEGER PRIMARY KEY, text TEXT NOT NULL, done_when TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'open', origin TEXT NOT NULL DEFAULT 'friend',
+            fails INTEGER NOT NULL DEFAULT 0, blocked_reason TEXT NOT NULL DEFAULT '',
+            result TEXT NOT NULL DEFAULT '', position REAL NOT NULL, created_at TEXT NOT NULL, closed_at TEXT);
+        CREATE TABLE steps (task_id INTEGER NOT NULL, n INTEGER NOT NULL, text TEXT NOT NULL,
+            done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (task_id, n));
+        INSERT INTO tasks (text, position, created_at) VALUES ('old job', 1, '2026-12-01T00:00:00+00:00');
+        INSERT INTO steps (task_id, n, text, done) VALUES (1, 1, 'did a thing', 1);""")
+restart()
+t = tasks.listed()[0]
+check("old steps read as notes", t["steps"] == [{"n": 1, "text": "did a thing", "done": 1, "planned": 0, "fails": 0}],
+      t["steps"])
+
 print("== the real store ==")
 check("data/tasks.db untouched", (REAL_DB.stat().st_mtime_ns if REAL_DB.exists() else None) == REAL_STAT)
 

@@ -148,6 +148,7 @@ TOOL_LABEL_TEXTS: dict[str, str] = {
     "add_task": "Adding to my task list.",
     "clear_tasks": "Clearing my task list.",
     "note_progress": "Noting that's done.",
+    "plan_task": "Planning it out.",
     "unblock_task": "Unblocking a task.",
     "check_health": "Checking how I'm feeling.",
     "save_memory": "Saving a memory.",
@@ -319,6 +320,26 @@ CONTINUE_NUDGE = (
     "it, and note_progress each step as it succeeds. When it's finished, clear it "
     "(clear_tasks with its number for a list task, set_task with an empty task "
     "otherwise), then tell my friend it's done.)")
+# Plan first (#10): a job that reaches a second round with no plan is asked for
+# one, once per task (tools.plan_nudge_due keeps the flag). A plan is help, not a
+# gate: if he ignores this, the job carries on as before.
+PLAN_NUDGE = (
+    "(This job is taking more than one round and has no plan yet. Before the next step, "
+    "write one with plan_task: the steps left, in order, one short line each.)")
+
+
+def _continue_nudge() -> str:
+    """CONTINUE_NUDGE, plus the warning when the plan's next step has failed twice."""
+    stuck = tools.stuck_line()
+    return f"{CONTINUE_NUDGE} {stuck}" if stuck else CONTINUE_NUDGE
+
+
+def _checkin_nudge() -> str:
+    """BATCH_CHECKIN_NUDGE, plus where the plan stands when there is one."""
+    count = tools.plan_count()
+    return f"{BATCH_CHECKIN_NUDGE} (My plan: {count}.)" if count else BATCH_CHECKIN_NUDGE
+
+
 # Resume: a turn that ends with a task still set goes straight on into another
 # working turn - no wait, no "picking that back up" phrase, no stall phrase - and
 # the model gets the whole run's step log, so it reads as one continuous job.
@@ -1341,17 +1362,21 @@ def _log_text(steps: list[str], facts: list[str] = ()) -> str:
     return head + log
 
 
-def _batch_messages(said: list[str], steps: list[str]) -> list[dict]:
+def _batch_messages(said: list[str], steps: list[str], plan_nudge: bool = False) -> list[dict]:
     """A fresh, small message list for the next round. The full list from the last
-    round would resend every tool result, which is what blows the token limits."""
+    round would resend every tool result, which is what blows the token limits.
+    `plan_nudge` (the first round boundary) asks for a plan if the task has none."""
     note = " ".join(s for s in said if s)
     _fold_steps(steps)
+    nudge = _continue_nudge()
+    if plan_nudge and tools.plan_nudge_due():
+        nudge += f" {PLAN_NUDGE}"
     return [
         {"role": "system", "content": _system_message()},
         *_recent_history_messages(),  # ends with this turn's transcript
         {"role": "assistant",
          "content": f"{note}\n({_log_text(steps, _run_facts)})".strip()},
-        {"role": "user", "content": CONTINUE_NUDGE},
+        {"role": "user", "content": nudge},
     ]
 
 
@@ -1364,7 +1389,7 @@ def _continue_messages() -> list[dict]:
         _fold_steps(_run_log)
         msgs[-1] = {"role": "assistant", "content":
                     f"{_history[-1]['content']}\n({_log_text(_run_log, _run_facts)})".strip()}
-    msgs.append({"role": "user", "content": CONTINUE_NUDGE})
+    msgs.append({"role": "user", "content": _continue_nudge()})
     return msgs
 
 
@@ -1419,7 +1444,7 @@ def _reply(transcript: str) -> None:
         batch += 1
         budget_used = free_used = empty_retries = 0
         batch_calls = batch_failed = 0
-        messages = _batch_messages(said, _run_log)
+        messages = _batch_messages(said, _run_log, plan_nudge=batch == 2)
         # Each round tries Groq again (fallback is sticky per turn). A second
         # round is a task, so it waits out a per-minute rate limit (#8).
         llm.new_turn(patient=True, should_stop=keys.interrupt.is_set)
@@ -1588,6 +1613,9 @@ def _reply(transcript: str) -> None:
                 failed = (counters.get(counters.TOOL_ERRORS) > errors_before
                           or result.startswith(f"Tool {name!r} failed"))
             ui.result(result, failed=failed)
+            # A failure counts against the plan's next step; the second one says
+            # so right in the result, before he can try it a third time.
+            stuck = tools.step_failed() if failed else ""
             trail.append(_trail_item(name, args, result, failed))
             _run_log.append(trail[-1])
             batch_calls += 1
@@ -1603,7 +1631,7 @@ def _reply(transcript: str) -> None:
             messages.append({
                 "role": "tool",
                 "tool_call_id": atc["id"],
-                "content": result,
+                "content": f"{result}\n{stuck}" if stuck else result,
             })
 
         if tools_arg is None:
@@ -1632,7 +1660,7 @@ def _reply(transcript: str) -> None:
         if (budget_used >= tools.MAX_TOOL_CALLS
                 and _next_batch(batch, tools.get_task(), batch_calls, batch_failed)):
             # Another round follows, so the text-only pass is a short check-in.
-            messages.append({"role": "user", "content": BATCH_CHECKIN_NUDGE})
+            messages.append({"role": "user", "content": _checkin_nudge()})
 
     # Loop exhausted without a clean text answer (model kept asking for tools
     # even on the final iteration). Record whatever content we last streamed.
@@ -2073,6 +2101,7 @@ SLASH_HELP = [
     "  /skills [show|undo <name>] - my skills, from the Skills folder on the desktop",
     "  /memory [words] - my whole system prompt, or search my older memories",
     "  /health - my vitals, printed instead of read aloud",
+    "  /tasks - my task list, with each plan and where I am in it",
     "  /silent - toggle: replies are printed, not spoken",
     "  /sleep - same as \"Milo, sleep\"",
     "  /help - this",
@@ -2215,6 +2244,9 @@ def _slash_command(text: str) -> str | None:
         _slash_memory(arg)
     elif cmd in ("skills", "skill"):
         _slash_skills(arg)
+    elif cmd == "tasks":
+        ui.event("tasks")
+        ui.block(tools.tasks_report())
     elif cmd == "health":
         ui.event("health")
         ui.block(health.report())
