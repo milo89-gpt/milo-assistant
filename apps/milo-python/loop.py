@@ -645,17 +645,20 @@ def _context_line() -> str:
 
 
 def _system_message() -> str:
-    """Compose the LLM system prompt: base + skills list + temporal context +
-    Phase 3 hot memory.
+    """Compose the LLM system prompt: base + skills list + Phase 3 hot memory +
+    temporal context (clock, tasks, working-on) last.
     
     The skills list is rescanned every turn (a dozen stats), which is what makes
-    a skill written last turn, or edited in Notepad, live on the next turn. It sits before
-    the clock line because it changes far less and is more stable.
+    a skill written last turn, or edited in Notepad, live on the next turn. Stable
+    parts go first and the clock line, which changes every minute, goes last, so a
+    local server's prompt cache reuses everything in front of it.
     """
     parts = [SYSTEM_PROMPT]
     skill_block = skills.prompt_block()
     if skill_block:
         parts.append(skill_block)
+    if _memory_block:
+        parts.append(_memory_block)
     
     # Background script status
     script_status = skills.get_active_scripts_status()
@@ -669,8 +672,6 @@ def _system_message() -> str:
         parts[-1] += f" Working on: {tools.get_task()}."
         if tools.progress_line():
             parts[-1] += f" {tools.progress_line()}"
-    if _memory_block:
-        parts.append(_memory_block)
     return "\n\n".join(parts)
 
 def _check_scripts_and_wake() -> bool:
@@ -1745,6 +1746,12 @@ def _slash_model(arg: str) -> None:
     models.save(choice)
     ui.event(f"model {ui.SEP} {choice.ref}",
              detail="env overrides this on restart" if models.env_pinned() else "saved")
+    if not llm._is_remote(choice.base_url):
+        # Same warm-up startup gives the local fallback: prefill this server's
+        # prompt cache off-thread so the first turn on it isn't a cold prefill.
+        threading.Thread(target=llm.warm_fallback,
+                         args=(_system_message(), tools.TOOLS_SCHEMA),
+                         name="llm-warm", daemon=True).start()
 
 
 # Same idea for /voice's list: the next typed bare number picks from it.
@@ -2093,7 +2100,7 @@ def _summarize_minute(segment_text: str, prior_minutes: list[str] | None = None)
     ]
     for attempt in (1, 2):
         try:
-            obj = chat_once_json(messages)
+            obj = chat_once_json(messages, background=True)
         except Exception as e:
             ui.note(f"meeting: minute summary attempt {attempt} failed: {type(e).__name__}: {e}")
             continue
@@ -2130,7 +2137,7 @@ def _write_report(minutes: list[str], transcript: str) -> str:
     for attempt in (1, 2):
         try:
             obj = chat_once_json(messages, max_tokens=REPORT_MAX_TOKENS,
-                                 timeout=MEETING_FINAL_SUMMARY_TIMEOUT_S)
+                                 timeout=MEETING_FINAL_SUMMARY_TIMEOUT_S, background=True)
         except Exception as e:
             ui.note(f"meeting: report attempt {attempt} failed: {type(e).__name__}: {e}")
             continue
@@ -2156,7 +2163,8 @@ def _summarize_meeting(minutes: list[str], transcript: str = "") -> dict:
     # Give it a generous timeout (the per-minute call keeps the default 60).
     for attempt in (1, 2):
         try:
-            obj = chat_once_json(messages, timeout=MEETING_FINAL_SUMMARY_TIMEOUT_S)
+            obj = chat_once_json(messages, timeout=MEETING_FINAL_SUMMARY_TIMEOUT_S,
+                                 background=True)
         except Exception as e:
             ui.note(f"meeting: final summary attempt {attempt} failed: {type(e).__name__}: {e}")
             continue
