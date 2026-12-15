@@ -4,7 +4,8 @@ Fired by `loop.py` at two trigger points:
 - the `awake -> asleep` transition (10s of silence)
 - conversation end (KeyboardInterrupt / loop exit, via try/finally)
 
-Calls the chat LLM (`llm.chat_once_json`, Groq by default) in JSON-object mode
+Calls the LLM (`llm.chat_once_json(background=True)`: the background model if
+MILO_LLM_BACKGROUND_MODEL / _URL are set, else the chat model) in JSON-object mode
 for the summary, embeds via the local Phase 1 pipeline on 8081, writes to cold,
 then promotes to hot. Every new memory is floored to `memory.NEW_MEMORY_FLOOR`
 first, so in practice all of them start hot and age out via the decay sweep.
@@ -113,7 +114,7 @@ def _generate_summary(history: list[dict[str, str]]) -> dict[str, Any] | None:
                            "Output ONLY the JSON object matching the schema, nothing else.",
             })
         try:
-            obj = chat_once_json(messages)
+            obj = chat_once_json(messages, background=True)
         except json.JSONDecodeError as e:
             last_err = f"JSON parse error: {e.msg}"
             continue
