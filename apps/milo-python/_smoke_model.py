@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -181,6 +182,36 @@ def test_probe() -> None:
     print("  ok")
 
 
+def test_local_30b() -> None:
+    print("== local-30b ==")
+    c, cands = models.resolve("local-30b", LIVE)
+    assert c is not None and not cands, cands
+    assert c.ref == "home/qwen3-30b-a3b" and c.base_url == models.HOME_URL
+    assert models.resolve("local", LIVE)[0].model == "qwen3.5-4b"     # the 4B keeps its name
+    assert models.resolve("5", LIVE)[0].alias == "wiro"                # numbers don't move
+    assert models.resolve(str(len(models.ALIASES)), LIVE)[0] == c
+    assert models.parse_ref(c.ref) == c and models.from_live(c.model, "home") == c
+    # The URL comes from config, so the Mac's address is never in code.
+    env = {**os.environ, "MILO_LLM_HOME_URL": "http://192.168.1.20:8083/v1"}
+    out = subprocess.run([sys.executable, "-c",
+                          "import models, llm; c = models.resolve('local-30b', [])[0];"
+                          "print(c.base_url, llm.configured(c.base_url) is None)"],
+                         env=env, capture_output=True, text=True, cwd=Path(__file__).parent)
+    assert out.stdout.split()[-2:] == ["http://192.168.1.20:8083/v1", "True"], out
+    try:
+        real_key = llm.API_KEY
+        llm.API_KEY = ""
+        lan = "http://192.168.1.20:8083/v1"
+        assert llm.configured(lan) is None, "the home 30B needs no key"
+        llm.set_model(lan, c.model, c.reasoning)
+        assert llm._reasoning_params(lan) == {}
+        assert models.provider_of(lan) != "groq"
+    finally:
+        llm.API_KEY = real_key
+        _restore_llm()
+    print("  ok")
+
+
 def main() -> int:
     try:
         test_live_filter()
@@ -189,6 +220,7 @@ def main() -> int:
         test_persistence()
         test_reasoning_gate()
         test_probe()
+        test_local_30b()
         after = _REAL_FILE.read_bytes() if _REAL_FILE.exists() else None
         assert after == _REAL_BEFORE, "real data/model was touched"
     finally:
