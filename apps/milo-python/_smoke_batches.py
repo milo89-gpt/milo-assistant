@@ -35,6 +35,13 @@ def reopen() -> None:
 def listed() -> list[dict]:
     return tasks.listed()
 
+# Never the real contact book (#9's group pick reads it) or memory store.
+import contacts
+import memory
+_SANDBOX = Path(tempfile.mkdtemp(prefix="milo-batches-"))
+contacts.DB_PATH = _SANDBOX / "contacts.db"
+memory.SQLITE_PATH, memory.CHROMA_DIR = _SANDBOX / "memory.db", _SANDBOX / "chroma"
+
 N, B = tools.MAX_TOOL_CALLS, loop.TASK_BATCHES
 
 

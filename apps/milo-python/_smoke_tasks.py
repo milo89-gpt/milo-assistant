@@ -142,6 +142,10 @@ check("pruned on the next start", tasks.get(old) is None and tasks.get(tid) is n
 # --- the tools and the loop on top of the store --------------------------------
 import loop   # noqa: E402  (after the store tests: importing it is slow)
 import tools  # noqa: E402
+import memory  # noqa: E402
+# set_task saves "I am currently working on ..." as a memory: never the real store.
+memory.SQLITE_PATH = Path(tempfile.mkdtemp(prefix="milo-tasks-mem-")) / "memory.db"
+memory.CHROMA_DIR = memory.SQLITE_PATH.parent / "chroma"
 
 print("== set a task, two steps, sleep, restart ==")
 redirect()

@@ -32,6 +32,12 @@ import llm
 import memory_writer
 import tools
 
+# Never the real task list: tools reads it for the prompt's task line (#1).
+import tempfile
+from pathlib import Path
+import tasks
+tasks.DB_PATH = Path(tempfile.mkdtemp(prefix="milo-llm-")) / "tasks.db"
+
 # Markers that mean reasoning made it into `content` instead of being hidden.
 THINK_MARKERS = ("<think", "</think", "<reasoning", "</reasoning", "<|channel|>", "<|start|>")
 
