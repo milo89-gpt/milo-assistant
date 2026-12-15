@@ -16,6 +16,8 @@ import loop
 import tools
 import tempfile
 tools.TASKS_FILE = Path(tempfile.mkdtemp()) / "tasks.json"   # never the real list
+import history
+history.DB_PATH = Path(tempfile.mkdtemp()) / "history.db"   # sleep keeps session words
 
 N, B = tools.MAX_TOOL_CALLS, loop.TASK_BATCHES
 

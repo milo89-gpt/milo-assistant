@@ -6,6 +6,8 @@ Today's tools:
 - ``check_time``: returns the current local date/time.
 - ``my_sessions``: dated lines from Milo's session log (see ``sessions.py``),
   filtered by how many days back and optional words. Read-only.
+- ``search_history``: up to three dated excerpts of the exact words from past
+  meetings and conversations (see ``history.py``). Read-only.
 - ``check_health``: Milo's read on his own body and services - CPU/RAM strain,
   disk, network, and the live state of chat, STT, TTS, and memory, plus the
   errors that have piled up this session (see ``health.py``). Read-only, so no
@@ -64,6 +66,7 @@ import counters
 import docs
 import health
 import mail
+import history
 import sessions
 import skills
 import ui
@@ -299,6 +302,12 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "under Earlier: in your prompt; use this to look further back.",
         {"days": _i("How many days back, 1 = today."),
          "about": _s("Optional words to look for, e.g. \"Sam\".")}),
+    _fn("search_history",
+        "Find the exact words said in past meetings and conversations: a name, a number, "
+        "a product, what was promised. For what you remember in general, use recall.",
+        {"about": _s("The words to find, e.g. \"Acme invoice\"."),
+         "days": _i("How many days back, 1 = today. Leave out to search everything kept.")},
+        ["about"]),
     _fn("set_task",
         "Note what you're in the middle of so you keep track across turns. Set it when "
         "starting a multi-step job. When it's done, call this with task \"\" to clear it "
@@ -527,6 +536,10 @@ def _tool_recall(args: dict[str, Any]) -> str:
 
 def _tool_my_sessions(args: dict[str, Any]) -> str:
     return sessions.tool_answer(args.get("days") or 1, str(args.get("about") or ""))
+
+
+def _tool_search_history(args: dict[str, Any]) -> str:
+    return history.tool_answer(str(args.get("about") or ""), args.get("days"))
 
 
 def _tool_check_time(args: dict[str, Any]) -> str:
@@ -1577,6 +1590,7 @@ _HANDLERS = {
     "recall": _tool_recall,
     "check_time": _tool_check_time,
     "my_sessions": _tool_my_sessions,
+    "search_history": _tool_search_history,
     "sleep": _tool_sleep,
     "set_task": _tool_set_task,
     "add_task": _tool_add_task,

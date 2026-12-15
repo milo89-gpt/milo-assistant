@@ -33,6 +33,7 @@ import soundfile as sf  # noqa: E402
 import counters  # noqa: E402
 import docs
 import health
+import history
 import keys
 import listen
 import llm
@@ -174,6 +175,7 @@ TOOL_LABEL_TEXTS: dict[str, str] = {
     "run_script": "Running one of my scripts.",
     "pbi_mcp": "Checking Poop Busters.",
     "my_sessions": "Checking what I've been up to.",
+    "search_history": "Looking back through my notes.",
 }
 _STALL_AUDIO = None
 _TOOL_LABEL_AUDIO: dict[str, object] = {}
@@ -1584,9 +1586,15 @@ def _on_sleep_or_exit(ending: str = "slept") -> None:
                 ui.warn(f"memory write failed: {type(e).__name__}: {e}")
     finally:
         # Even on a Ctrl-C mid-summary: no line of his own means code writes one.
-        sessions.close(line, task=task, ending=ending,
-                       tools_used=sessions.tools_from_history(_history))
-        _history = []
+        sess = sessions.current()
+        try:
+            sid = sessions.close(line, task=task, ending=ending,
+                                 tools_used=sessions.tools_from_history(_history))
+            # His words, kept for search_history before _history is drained.
+            history.index_session(sid, _history,
+                                  started_at=sess["started_at"] if sess else None)
+        finally:
+            _history = []
 
 
 def capture_and_transcribe(*, onset_timeout: float | None = None,
@@ -1858,6 +1866,7 @@ SLASH_HELP = [
     "  /memory [words] - my whole system prompt, or search my older memories",
     "  /health - my vitals, printed instead of read aloud",
     "  /sessions [days] - what I did each time I was awake (today, or the last N days)",
+    "  /history <words> - find the exact words in past meetings and conversations",
     "  /silent - toggle: replies are printed, not spoken",
     "  /sleep - same as \"Milo, sleep\"",
     "  /help - this",
@@ -1995,6 +2004,12 @@ def _slash_sessions(arg: str) -> None:
              if rows else "nothing logged")
 
 
+def _slash_history(arg: str) -> None:
+    """/history <words>: what search_history would give him. Read-only."""
+    ui.event("history", detail=arg or "what to look for?")
+    ui.block(history.tool_answer(arg))
+
+
 def _slash_command(text: str) -> str | None:
     """A typed line starting with "/". Never wakes Milo, never reaches the LLM.
     Returns "sleep" when the caller should put him to sleep."""
@@ -2015,6 +2030,8 @@ def _slash_command(text: str) -> str | None:
         ui.block(health.report())
     elif cmd == "sessions":
         _slash_sessions(arg)
+    elif cmd == "history":
+        _slash_history(arg)
     elif cmd == "silent":
         global _silent
         _silent = not _silent
@@ -2432,8 +2449,11 @@ def run_meeting_mode() -> None:
     else:
         ui.note("meeting: no speech captured - skipping summary/email/memory")
     # One session for the whole meeting; nothing said means nothing logged.
-    sessions.close(sessions.meeting_line((final.get("topics") or []) if all_lines else []),
-                   ending="meeting ended", turns=len(all_lines), steps=0)
+    meeting_id = sessions.close(
+        sessions.meeting_line((final.get("topics") or []) if all_lines else []),
+        ending="meeting ended", turns=len(all_lines), steps=0)
+    if all_lines:   # searchable by search_history; keyed by file name, so never twice
+        history.index_meeting(transcript_path, all_lines, session_id=meeting_id)
 
     if tf is not None:
         try:
@@ -2510,6 +2530,10 @@ def main() -> int:
             ok=not bad)
     mem = _startup_memory_sweep()
     ui.step("memory", mem or "unavailable - no recall or writeback", ok=bool(mem))
+    # Meeting transcripts not indexed yet (all of them, the first time).
+    backfilled = history.backfill_meetings(MEETING_DIR)
+    if backfilled:
+        ui.note(f"history: indexed {backfilled} meeting transcript(s)")
     # Prime the local fallback's prompt cache off-thread. Cold, the system
     # prompt + tool schemas are ~4.4k tokens = ~85 s of CPU prefill, which
     # would blow the 60 s stream timeout on the first fallback turn; warm, a

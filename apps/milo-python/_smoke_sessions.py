@@ -19,14 +19,19 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import counters
+import history
 import sessions
 
 REAL_DB = sessions.DB_PATH
+REAL_HISTORY = history.DB_PATH
+_hist_existed = REAL_HISTORY.exists()
+_hist_mtime = REAL_HISTORY.stat().st_mtime if _hist_existed else None
 _real_existed = REAL_DB.exists()
 _real_mtime = REAL_DB.stat().st_mtime if _real_existed else None
 
 TMP = Path(tempfile.mkdtemp(prefix="milo-sessions-"))
 sessions.DB_PATH = TMP / "sessions.db"
+history.DB_PATH = TMP / "history.db"   # the loop hooks now keep session words too
 
 FAILS = 0
 
@@ -261,6 +266,9 @@ print("== real file untouched ==")
 check(REAL_DB.exists() == _real_existed
       and (not _real_existed or REAL_DB.stat().st_mtime == _real_mtime),
       f"{REAL_DB} untouched")
+check(REAL_HISTORY.exists() == _hist_existed
+      and (not _hist_existed or REAL_HISTORY.stat().st_mtime == _hist_mtime),
+      f"{REAL_HISTORY} untouched")
 
 print()
 print("all OK" if not FAILS else f"{FAILS} FAILED")

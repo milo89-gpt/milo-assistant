@@ -1867,6 +1867,10 @@ intentionally a separate file.
   memory writer's `session_line`, `my_sessions` or `/sessions`, run
   `_smoke_sessions.py` (offline; redirects `sessions.DB_PATH` to a temp dir and
   fakes the memory writer's LLM call and memory store).
+- After touching `history.py`, `search_history`, `/history`, or where
+  `_on_sleep_or_exit` / `run_meeting_mode` hand words to it, run
+  `_smoke_history.py` (offline; temp-dir history and session files, runs every
+  check on FTS5 and again on the LIKE fallback).
 - **When adding a tool**, three places need the name: `TOOLS_SCHEMA`,
   `_HANDLERS`, and `loop.TOOL_LABEL_TEXTS`. A missing label is silently skipped
   at play time rather than raising. `_smoke.py`'s `== tool wiring ==` block
