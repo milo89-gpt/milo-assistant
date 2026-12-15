@@ -184,6 +184,8 @@ TOOL_LABEL_TEXTS: dict[str, str] = {
     "write_skill": "Writing a skill for myself.",
     "undo_skill": "Putting that skill back.",
     "run_script": "Running one of my scripts.",
+    "check_script": "Checking on my script.",
+    "stop_script": "Stopping my script.",
     "pbi_mcp": "Checking Poop Busters.",
     "my_sessions": "Checking what I've been up to.",
     "search_history": "Looking back through my notes.",
@@ -445,6 +447,15 @@ SNOOZE_RE = re.compile(r"\bsnooze\b", re.IGNORECASE)
 SNOOZE_WINDOW_S = 30 * 60      # how long after a reminder "snooze that" still means it
 _last_reminder: tuple[dict, float] | None = None   # (entry, monotonic time said)
 MISSED_SAID_TEXT = "While I was off, these came due."
+
+# A script that went to the background has ended (skills.take_finished). It
+# comes as the next turn's message, never in the system prompt, so the cached
+# prompt prefix stays the same.
+JOB_NUDGE = (
+    "(A script I started earlier has ended. This is not my friend speaking.\n"
+    "{notes}\n"
+    "I tell my friend what came of it in a sentence or two, and carry on if it was "
+    "part of my task.)")
 
 # ------------------------------------------------------------------------- #
 # Meeting mode
@@ -787,12 +798,6 @@ def _system_message() -> str:
         parts.append(skill_block)
     if _memory_block:
         parts.append(_memory_block)
-    
-    # Background script status
-    script_status = skills.get_active_scripts_status()
-    if script_status:
-        parts.append(script_status)
-        
     parts.append(_context_line())
     if tools.tasks_line():
         parts[-1] += f" {tools.tasks_line()}"
@@ -807,17 +812,6 @@ def _system_message() -> str:
     if earlier:
         parts.append(earlier)
     return "\n\n".join(parts)
-
-def _check_scripts_and_wake() -> bool:
-    """Check if any background scripts just finished. If so, wake Milo."""
-    with skills._scripts_lock:
-        for pid, info in skills._active_scripts.items():
-            if info["finished"]:
-                # A script just finished - wake Milo up
-                # We just need to signal that he should wake
-                return True
-    return False
-
 
 
 def _recent_history_messages() -> list[dict]:
@@ -1932,6 +1926,14 @@ def _mail_turn(item: dict) -> str | None:
         _resume_blocked = _turn_interrupted or _turn_calls <= _turn_failed
 
 
+def _job_turn(notes: str) -> str | None:
+    """Scripts that went to the background have ended: one turn to report them.
+    Returns "sleep" when the turn asked to."""
+    ui.blank()
+    ui.event("script finished", detail=notes.splitlines()[0])
+    return reply(JOB_NUDGE.format(notes=notes))
+
+
 def _say(text: str, lead: object = None) -> bool:
     """Say one line aloud (and print it), after an optional pre-rendered `lead`
     phrase. Space cuts it. False if it was cut."""
@@ -2234,6 +2236,12 @@ class _Either:
         return any(e.is_set() for e in self.events)
 
 
+# One wake event for both kinds of background news: a script job that ends in
+# the background sets mailwatch's `arrived`, so next_input's clear-then-take
+# order and its soft_stop cover finished jobs too.
+skills.job_done = mailwatch.arrived
+
+
 def next_input(*, onset_timeout: float | None = None,
                take_mail: bool = False,
                take_due: bool = False) -> tuple[str, object, bool] | None:
@@ -2244,8 +2252,9 @@ def next_input(*, onset_timeout: float | None = None,
     None means `onset_timeout` passed with nothing said and nothing typed.
 
     With ``take_mail`` (main() only, never the consent prompt), kind can also be
-    "mail", with a mailwatch item in place of the text. Mail waits while the
-    line has text, and only ends a capture between utterances (soft_stop).
+    "mail", with a mailwatch item in place of the text, or "job", with the notes
+    for scripts that ended in the background. Both wait while the line has
+    text, and only end a capture between utterances (soft_stop).
     With ``take_due`` (main() only), kind can be "due", with a schedule entry,
     the same way; due entries go before mail. Meeting mode never calls this, so
     anything due in a meeting waits.
@@ -2284,6 +2293,9 @@ def next_input(*, onset_timeout: float | None = None,
                 return "mail", mailwatch.inbox.get_nowait(), False
             except Empty:
                 pass
+            notes = skills.take_finished()
+            if notes:
+                return "job", "\n".join(notes), False
         soft = [e for e, on in ((mailwatch.arrived, take_mail), (schedule.arrived, take_due)) if on]
         try:
             t = capture_and_transcribe(onset_timeout=onset_timeout,
@@ -2490,11 +2502,11 @@ SLASH_HELP = [
     "  /skills [show|undo <name>] - my skills, from the Skills folder on the desktop",
     "  /memory [words] - my whole system prompt, or search my older memories",
     "  /health - my vitals, printed instead of read aloud",
-    "  /schedule - reminders and scheduled jobs coming up",
     "  /tasks - my task list, with each plan and where I am in it",
+    "  /schedule - reminders and scheduled jobs coming up",
+    "  /timers [cancel] - my own timers, or cancel them all",
     "  /sessions [days] - what I did each time I was awake (today, or the last N days)",
     "  /history <words> - find the exact words in past meetings and conversations",
-    "  /timers [cancel] - my own timers, or cancel them all",
     "  /silent - toggle: replies are printed, not spoken",
     "  /sleep - same as \"Milo, sleep\"",
     "  /help - this",
@@ -2659,15 +2671,15 @@ def _slash_command(text: str) -> str | None:
     elif cmd == "health":
         ui.event("health")
         ui.block(health.report())
-    elif cmd == "sessions":
-        _slash_sessions(arg)
-    elif cmd == "history":
-        _slash_history(arg)
     elif cmd == "schedule":
         coming = schedule.upcoming()
         ui.event(f"{len(coming)} on my schedule")
         for e in coming:
             ui.result(schedule.describe(e))
+    elif cmd == "sessions":
+        _slash_sessions(arg)
+    elif cmd == "history":
+        _slash_history(arg)
     elif cmd in ("timers", "timer"):
         if arg.lower() == "cancel":
             ui.event("my timers cancelled", detail=str(selfwake.cancel_all()))
@@ -3212,17 +3224,6 @@ def main() -> int:
                 # 1. Check for queued mail and anything on the schedule now due
                 got = next_input(take_mail=True, take_due=True)
                 if got is None:
-                    # 2. Check if any background scripts just finished to wake him
-                    if _check_scripts_and_wake():
-                        ui.event("Background process finished")
-                        _mark_wake("own_timer")
-                        if selfwake.in_quiet_hours():
-                            _begin_quiet()   # he woke himself in quiet hours: no voice
-                        counters.mark_session()
-                        awake = True
-                        # Trigger a turn to let him report on the script
-                        reply("A background script has finished. Check your status.")
-                        continue
                     continue
                 kind, transcript, echoed = got
                 if kind == "mail":
@@ -3231,6 +3232,19 @@ def main() -> int:
                     counters.mark_session()
                     awake = True
                     if _mail_turn(transcript) == "sleep":
+                        _on_sleep_or_exit()
+                        awake = False
+                    continue
+                if kind == "job":
+                    # A script of his that ended in the background wakes him: he woke
+                    # himself (#6), and in quiet hours it's a quiet session (#7).
+                    # His report is the chime.
+                    _mark_wake("own_timer")
+                    if selfwake.in_quiet_hours():
+                        _begin_quiet()
+                    counters.mark_session()
+                    awake = True
+                    if _job_turn(transcript) == "sleep":
                         _on_sleep_or_exit()
                         awake = False
                     continue
@@ -3313,7 +3327,8 @@ def main() -> int:
                 # He just asked his friend something: listen once before going on.
                 listen_first = tools.take_just_asked()
                 if (resuming and not listen_first and not keys.busy()
-                        and mailwatch.inbox.empty() and schedule.inbox.empty()):
+                        and mailwatch.inbox.empty() and schedule.inbox.empty()
+                        and skills.finished.empty()):
                     _resume_task()
                     continue
                 ui.status(f"listening - {_awake_timeout_s:.0f}s to sleep")
@@ -3340,6 +3355,11 @@ def main() -> int:
                         _held_self.append(transcript)
                         continue
                     if _due_turn(transcript) == "sleep":
+                        _on_sleep_or_exit()
+                        awake = False
+                    continue
+                if kind == "job":
+                    if _job_turn(transcript) == "sleep":
                         _on_sleep_or_exit()
                         awake = False
                     continue
