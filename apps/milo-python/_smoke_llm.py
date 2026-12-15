@@ -486,9 +486,12 @@ def _check_prompt_prefix() -> None:
             return cls.at
 
     real_dt, real_mem = loop.datetime, loop._memory_block
+    real_earlier = loop.sessions.prompt_block
     try:
         loop.datetime = _Clock
         loop._memory_block = "Things I remember:\n- his mom's birthday is March 14"
+        # #6's last sessions; their ages move by the minute, like the clock line.
+        loop.sessions.prompt_block = lambda: f"Earlier:\n- {_Clock.at.minute}m ago (voice): we talked"
         first = loop._system_message()
         _Clock.at = _dt(2026, 12, 15, 14, 42)
         second = loop._system_message()
@@ -497,10 +500,13 @@ def _check_prompt_prefix() -> None:
         assert first[:cut] == second[:cut], "everything before the clock line must match"
         assert first.startswith(loop.SYSTEM_PROMPT)
         assert loop._memory_block in first[:cut], "the memory block belongs in the stable part"
-        assert "\n\n" not in first[cut + 2:], "the clock / tasks / working-on line comes last"
+        tail = first[cut + 2:].split("\n\n")
+        assert len(tail) <= 2 and all(t.startswith("Earlier:") for t in tail[1:]), \
+            "the clock / tasks / working-on line comes last, but for #6's Earlier: lines"
         print(f"[smoke] {cut} of {len(first)} chars shared a minute apart")
     finally:
         loop.datetime, loop._memory_block = real_dt, real_mem
+        loop.sessions.prompt_block = real_earlier
 
 
 def _check_config() -> None:
