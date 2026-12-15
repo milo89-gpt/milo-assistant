@@ -43,6 +43,8 @@ REAL_SESSIONS = sessions.DB_PATH
 REAL_SESSIONS_STAT = REAL_SESSIONS.stat().st_mtime_ns if REAL_SESSIONS.exists() else None
 sessions.DB_PATH = _TMP / "sessions.db"
 loop.LAST_WAKE_FILE = _TMP / "last_wake"
+import history  # noqa: E402
+history.DB_PATH = _TMP / "history.db"   # sleep indexes the session's words (#15)
 loop._MEMORY_OK = False
 
 UTC = timezone.utc
@@ -234,8 +236,12 @@ def fake_play(*audios):
         SAID_IN_MEETING.append("Reminder.")
 
 
-def fake_reply(text, *, resume=False):
+PATIENT_REPLIES: list[bool] = []
+
+
+def fake_reply(text, *, resume=False, patient=False):
     REPLIES.append(text)
+    PATIENT_REPLIES.append(patient)
     return None
 
 
@@ -343,6 +349,7 @@ check("announced in one line", SAID == ["Scheduled task: do the morning briefing
 check("it's the current task", tools.get_task() == "do the morning briefing", tools.get_task())
 check("one working turn started with the scheduled nudge",
       len(REPLIES) == 1 and "do the morning briefing" in REPLIES[0] and "schedule" in REPLIES[0])
+check("the scheduled job's turn is patient (#8)", PATIENT_REPLIES[-1:] == [True], PATIENT_REPLIES)
 check("the repeat rolled to tomorrow", schedule.soonest()["due_at"] == local(2026, 12, 22, 8).astimezone(UTC))
 check("an unfinished one carries on through the resume path",
       loop._can_resume(tools.get_task(), loop._resumes, False))
@@ -524,10 +531,16 @@ DURING: list[tuple] = []
 SCRIPT: list = []
 
 
-def scripted_reply(text, *, resume=False):
+QUIET_STATE: list[tuple] = []   # (llm.PATIENT, tools.friend_present) during the turn
+REPLY_CTX: list = []            # #18's reply context for his friend during the turn
+
+
+def scripted_reply(text, *, resume=False, patient=False):
     REPLIES.append(text)
     counters.bump(counters.TURNS)
     DURING.append((loop._silent, selfwake.quiet(), tools.get_task()))
+    QUIET_STATE.append((loop.llm.PATIENT, tools.friend_present))
+    REPLY_CTX.append(tools.reply_context_for(FRIEND))
     for step in SCRIPT:
         OUTS.append(step())
     if tools._sleep_requested:
@@ -577,6 +590,9 @@ check("silent and quiet for the whole turn", DURING and DURING[0][:2] == (True, 
 check("the task the timer is for is current", DURING and DURING[0][2] == "chase the Acme invoice", DURING)
 check("no chime, nothing said by code", PLAYED == [] and SAID == [], (PLAYED, SAID))
 check("voice back after, as it was", loop._silent == was_silent and not selfwake.quiet())
+check("patient, and nobody present, during the quiet turn (#8, #12)",
+      QUIET_STATE[-1:] == [(True, False)], QUIET_STATE)
+check("both back after", (loop.llm.PATIENT, tools.friend_present) == (False, True))
 check("first timer of the session set", OUTS[0].startswith("My own timer is set"), OUTS[0])
 check("a second timer in one quiet session: refused", OUTS[1].startswith("Not set: I've already set one"), OUTS[1])
 check("email to anyone else: refused", OUTS[2].startswith("Not sent: nobody is here"), OUTS[2])
@@ -635,8 +651,30 @@ check("one turn with the answer, not the contact-mail nudge",
       and "An email just arrived" not in REPLIES[0], REPLIES)
 check("worked quietly, on that task", DURING and DURING[0] == (True, True, "chase the Acme invoice"), DURING)
 check("no longer waiting", tasks.get(tid)["status"] == "open" and selfwake.waiting() == [])
+check("a send_email to his friend in that turn threads under the answer (#18)",
+      REPLY_CTX and (REPLY_CTX[-1] or {}).get("subject") == reply_msg["subject"], REPLY_CTX[-1:])
+check("... and only in that turn", tools.reply_context_for(FRIEND) is None)
 loop._on_sleep_or_exit()
 check("nothing more emailed", SENT == [], SENT)
+print("== an emailed answer also answers an ask_friend question (#12 x #7) ==")
+SENT.clear(), REPLIES.clear(), DURING.clear()
+qid = tasks.create("book the van", front=True)
+loop._begin_quiet()
+asked = tools.dispatch("ask_friend", {"question": "Which day suits you?"})
+check("in a quiet session ask_friend parks for later, not 'out loud'",
+      "out loud" not in asked and "when they're next here" in asked, asked)
+check("parked", tasks.get(qid)["status"] != "done"
+      and any(t["id"] == qid and t["waiting"] for t in tools._load_tasks()))
+loop._end_quiet(send=False)
+ans = {"from_email": FRIEND, "from": "Will", "subject": f"Re: Milo needs you: day [task {qid}]",
+       "body": "Thursday."}
+loop._mark_wake("email")
+loop._mail_turn({"contact": {"name": "Will"}, "msg": ans})
+check("the question is answered, so the task is current for the turn",
+      DURING and DURING[-1][2] == "book the van", DURING)
+check("no longer waiting", not any(t["id"] == qid and t["waiting"] for t in tools._load_tasks()))
+loop._on_sleep_or_exit()
+
 os.environ["FRIEND_EMAIL"] = "friend@example.com"
 try:
     import contacts   # noqa: E402

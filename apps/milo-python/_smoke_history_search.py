@@ -175,6 +175,9 @@ import loop  # noqa: E402  (after the redirects)
 import tools  # noqa: E402
 
 history.DB_PATH = TMP / "history-wiring.db"
+import tasks  # noqa: E402
+tasks.DB_PATH = TMP / "tasks.db"          # the loop's sleep hooks open the task store (#1)
+loop.LAST_WAKE_FILE = TMP / "last_wake"   # and stamp the wake (#6)
 names = [t["function"]["name"] for t in tools.TOOLS_SCHEMA]
 check("search_history" in names and "search_history" in tools._HANDLERS
       and loop.TOOL_LABEL_TEXTS.get("search_history") == "Looking back through my notes.",

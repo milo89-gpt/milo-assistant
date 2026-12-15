@@ -195,6 +195,8 @@ import loop   # noqa: E402
 import tools  # noqa: E402
 
 loop.LAST_WAKE_FILE = TMP / "last_wake"
+import tasks  # noqa: E402
+tasks.DB_PATH = TMP / "tasks.db"   # sleep and wake touch the task store (#1)
 loop._MEMORY_OK = True
 loop.memory_writer = memory_writer
 loop._mark_wake("friend_typed")

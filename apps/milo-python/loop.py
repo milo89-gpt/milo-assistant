@@ -441,6 +441,7 @@ ANSWER_NUDGE = (
 # "Milo, cancel your timers": his own timers only (his friend's reminders stay).
 CANCEL_TIMERS_RE = re.compile(r"\bcancel\b.*\b(?:your|my)\s+(?:own\s+)?timers?\b", re.IGNORECASE)
 _quiet_restore: bool | None = None   # _silent before a quiet session, while one runs
+_quiet_patient: tuple[bool, bool] = (False, True)   # llm.PATIENT, tools.friend_present before it
 _friend_present = False              # his friend has talked to him since he woke
 _held_self: list[dict] = []          # his own timers that came due while his friend was here
 
@@ -867,9 +868,11 @@ def _summarize_history(note: list[str], old: list[str]) -> list[str]:
     exchanges folded in. Raises on any failure; compress_old falls back."""
     prompt = HISTORY_NOTE_PROMPT.format(note="\n".join(note) or "(nothing yet)",
                                         talk="\n".join(old), n=HISTORY_NOTE_LINES)
-    # background=True (#20, PR #31) goes here once that's in this branch's base.
+    # background=True (#20): the home model when one is set, so the fold spends
+    # none of Groq's per-minute tokens; chat_once_json falls back to the chat model.
     obj = chat_once_json([{"role": "user", "content": prompt}],
-                         max_tokens=HISTORY_NOTE_MAX_TOKENS, timeout=HISTORY_NOTE_TIMEOUT_S)
+                         max_tokens=HISTORY_NOTE_MAX_TOKENS, timeout=HISTORY_NOTE_TIMEOUT_S,
+                         background=True)
     lines = obj.get("note") if isinstance(obj, dict) else None
     if not isinstance(lines, list) or not any(isinstance(x, str) and x.strip() for x in lines):
         raise ValueError("no note in the reply")
@@ -1447,8 +1450,10 @@ def _summarize_steps(steps: list[str]) -> list[str]:
     limit). Raises on any failure; compress_old falls back."""
     prompt = TASK_FACTS_PROMPT.format(task=tools.get_task() or "(none set)",
                                       steps="\n".join(steps), n=TASK_FACTS_PER_SUMMARY)
+    # background=True (#20): off Groq's per-minute window, which the job itself needs.
     obj = chat_once_json([{"role": "user", "content": prompt}],
-                         max_tokens=TASK_FACTS_MAX_TOKENS, timeout=TASK_FACTS_TIMEOUT_S)
+                         max_tokens=TASK_FACTS_MAX_TOKENS, timeout=TASK_FACTS_TIMEOUT_S,
+                         background=True)
     facts = obj.get("facts") if isinstance(obj, dict) else None
     if not isinstance(facts, list):
         raise ValueError("no facts list in the reply")
@@ -2032,9 +2037,9 @@ def _due_turn(entry: dict) -> str | None:
     with tools.task_origin(entry.get("origin") or "friend"):
         tools.set_task_text(entry["text"])
     _resumes = 0
-    # TODO(#8): once PR #27 lands, run this turn patient (llm.PATIENT / reply(patient=True))
-    # so a scheduled job waits out Groq's rate limit instead of falling back.
-    go = reply(SCHEDULED_NUDGE.format(task=entry["text"]))
+    # Patient (#8): a scheduled job waits out Groq's per-minute rate limit instead
+    # of falling back to the small local model; Space still cuts the wait short.
+    go = reply(SCHEDULED_NUDGE.format(task=entry["text"]), patient=True)
     _resume_blocked = _turn_interrupted or _turn_calls <= _turn_failed
     return go
 
@@ -2042,11 +2047,18 @@ def _due_turn(entry: dict) -> str | None:
 def _begin_quiet() -> None:
     """A quiet session: his own timer, or an answer to his email, with nobody here.
     Replies are printed, never spoken (_silent), until it ends - _end_quiet runs in
-    _on_sleep_or_exit's finally, so a crash can't leave him mute."""
-    global _silent, _quiet_restore
+    _on_sleep_or_exit's finally, so a crash can't leave him mute.
+
+    Nobody is waiting on a quiet session, so every turn in it is patient (#8's
+    session-wide llm.PATIENT), and tools knows nobody is there (#12's
+    friend_present): ask_friend parks the task for later instead of "asking aloud"."""
+    global _silent, _quiet_restore, _quiet_patient
     if _quiet_restore is None:
         _quiet_restore = _silent
+        _quiet_patient = (llm.PATIENT, tools.friend_present)
     _silent = True
+    llm.PATIENT = True
+    tools.friend_present = False
     selfwake.begin_quiet()
 
 
@@ -2064,6 +2076,7 @@ def _end_quiet(send: bool = True) -> None:
         ui.warn(f"needs-you email failed: {type(e).__name__}: {e}")
     finally:
         _silent, _quiet_restore = _quiet_restore, None
+        llm.PATIENT, tools.friend_present = _quiet_patient
 
 
 def _self_wake_turn(entry: dict) -> str | None:
@@ -2091,10 +2104,21 @@ def _answer_turn(task: dict, msg: dict) -> str | None:
     ui.event("my friend answered", detail=task["text"])
     if not _friend_present:
         _begin_quiet()
+    # #12 x #7: if the task was parked by ask_friend, this email answers that
+    # question too; otherwise it stays 'waiting', focus_task can't make it current,
+    # and ANSWER_NUDGE would describe a task that isn't the current one.
+    tools.answer_question(task["id"], msg.get("body") or "")
     selfwake.take_answer(task)
     tools.focus_task(task["id"])
     _resumes = 0
-    go = reply(ANSWER_NUDGE.format(task=task["text"], body=msg.get("body") or "(empty)"))
+    # #18: a send_email back to his friend in this turn is a reply in the same
+    # thread, as in _mail_turn. tell_friend doesn't use it on purpose: its subject
+    # carries the kind and the [task N] tag, which a "Re:" subject would replace.
+    tools.set_reply_context(msg)
+    try:
+        go = reply(ANSWER_NUDGE.format(task=task["text"], body=msg.get("body") or "(empty)"))
+    finally:
+        tools.set_reply_context(None)
     _resume_blocked = _turn_interrupted or _turn_calls <= _turn_failed
     return go
 

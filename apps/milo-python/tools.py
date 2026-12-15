@@ -472,6 +472,16 @@ def take_answer(said: str) -> str:
     return ""
 
 
+def answer_question(task_id: int, text: str) -> bool:
+    """Answer a task's open question from elsewhere (his friend's reply to a #7
+    "needs you" email). False when it had none."""
+    try:
+        return tasks.answer(task_id, " ".join((text or "").split())[:MAX_QUESTION_CHARS])
+    except (sqlite3.Error, OSError) as e:   # called from the loop, not dispatch
+        ui.warn(f"answer not saved: {e}")
+        return False
+
+
 def question_to_raise() -> tuple[int, str] | None:
     """The oldest question for my friend not yet asked aloud this session: his
     first line when his friend next speaks. Marks it asked."""
@@ -687,23 +697,35 @@ PBI_TIMEOUT = (3, 20)
 # here - it only costs tokens on every request until it's given a group.
 CORE = "core"
 TOOL_GROUPS: dict[str, tuple[str, ...]] = {
-    CORE: ("recall", "check_time", "set_task", "add_task", "clear_tasks", "note_progress",
-           "unblock_task", "sleep", "save_memory", "web_search", "read_skill", "use_tools"),
-    "mail": ("send_email", "read_email", "search_email"),
+    CORE: ("recall", "check_time", "set_task", "sleep", "save_memory", "web_search",
+           "read_skill", "use_tools"),
+    # On by itself whenever a task is set (open_groups, set_task), so the rest of
+    # the task tools are there for every step of a job without costing small talk.
+    "tasks": ("add_task", "clear_tasks", "note_progress", "unblock_task", "plan_task",
+              "ask_friend"),
+    "schedule": ("remind", "schedule_task", "list_schedule", "cancel_schedule", "wake_me"),
+    "past": ("my_sessions", "search_history"),
+    "web": ("read_page",),
+    "mail": ("send_email", "read_email", "search_email", "tell_friend"),
     "files": ("create_doc", "check_files", "read_file", "append_to_doc", "create_folder",
               "move_items", "rename_items", "remove_folder"),
     "contacts": ("find_contact", "list_contacts", "add_contact", "edit_contact"),
-    "skills": ("write_skill", "undo_skill", "run_script"),
+    "skills": ("write_skill", "patch_skill", "undo_skill", "run_script", "check_script",
+               "stop_script"),
     "business": ("pbi_mcp",),
     "health": ("check_health",),
 }
 # One line each, shown to him in use_tools' description: that's how he knows
 # what he can turn on.
 GROUP_HELP: dict[str, str] = {
+    "tasks": "task list, progress, plan, ask my friend",
+    "schedule": "reminders, scheduled jobs, my own timers",
+    "past": "earlier sessions and what was said",
+    "web": "read a web page",
     "mail": "read, search, send email",
     "files": "documents folder: read, write, move, rename",
     "contacts": "people's details",
-    "skills": "write skills, run their scripts",
+    "skills": "write, fix skills; run, check, stop scripts",
     "business": "Poop Busters data",
     "health": "your own vitals",
 }
@@ -712,6 +734,12 @@ GROUP_HELP: dict[str, str] = {
 # A contact's first name (capitalized, as a transcript writes it) brings in
 # contacts, and a tool's own name in the text brings in its group.
 GROUP_WORDS: dict[str, str] = {
+    "tasks": "task todo to-do queue plan step checklist unblock stuck",
+    "schedule": "remind reminder schedule every daily weekday weekly monthly tomorrow "
+                "tonight noon midnight minute hour oclock timer alarm snooze later",
+    "past": "yesterday earlier ago session history said talked promised conversation "
+            "discussed mentioned",
+    "web": "page webpage website site url link article http https www",
     "mail": "email e-mail mail gmail inbox unread reply respond send sent forward "
             "message wrote cc subject",
     "files": "file folder document doc docs desktop download note list sheet "
@@ -731,6 +759,8 @@ GROUP_WORDS: dict[str, str] = {
 _GROUP_RE = {g: re.compile(r"\b(?:" + "|".join(re.escape(w) for w in words.split())
                            + r")(?:s|es|d|ed|ing)?\b")
              for g, words in GROUP_WORDS.items()}
+# "at 3pm", "at 7:30 am": a clock time is a reminder or a scheduled job.
+_CLOCK_RE = re.compile(r"\b\d{1,2}(?::\d\d)?\s*(?:am|pm|a\.m\.|p\.m\.)(?!\w)")
 _GROUP_OF = {name: g for g, names in TOOL_GROUPS.items() for name in names}
 _active_groups: set[str] = set()   # on for this job; cleared with the task or at sleep
 
@@ -760,6 +790,8 @@ def pick_groups(text: str) -> set[str]:
     """The groups a request needs, from plain word matching - no model call."""
     low = (text or "").lower()
     picked = {g for g, rx in _GROUP_RE.items() if rx.search(low)}
+    if _CLOCK_RE.search(low):
+        picked.add("schedule")
     picked |= {group_of(n) for n in re.findall(r"\b[a-z]+_[a-z_]+\b", low) if n in _GROUP_OF}
     if any(re.search(rf"\b{re.escape(n)}\b", text or "") for n in _contact_first_names()):
         picked.add("contacts")
@@ -781,6 +813,8 @@ def open_groups(said: str, *, new_job: bool) -> frozenset[str]:
     if new_job and not get_task():
         _active_groups.clear()
     _active_groups.update(pick_groups(f"{said}\n{get_task()}"))
+    if get_task():
+        _active_groups.add("tasks")
     return active_groups()
 
 
@@ -1243,6 +1277,7 @@ def _tool_set_task(args: dict[str, Any]) -> str:
     text = str(args.get("task") or "")
     if _normalize_task(text):
         task = set_task_text(text, str(args.get("done_when") or ""))
+        _active_groups.add("tasks")   # the rest of the task tools, from the next step
         # Store the active task as a memory so it persists and is injected
         _remember_task(f"task-active-{int(datetime.now().timestamp())}",
                        f"I am currently working on: {task}", 1.0, "current task", task)
@@ -1622,6 +1657,7 @@ def _tool_quick_search(args: dict[str, Any]) -> str:
 
     lines = [f"{i}. {h['title']} - {h['snippet']} ({h['url']})"
              for i, h in enumerate(results, 1)]
+    _active_groups.add("web")   # read_page, to open one of these from the next step
     return "\n".join(lines)
 
 
