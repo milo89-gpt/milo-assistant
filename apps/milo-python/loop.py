@@ -168,6 +168,7 @@ TOOL_LABEL_TEXTS: dict[str, str] = {
     "add_contact": "Saving a contact.",
     "edit_contact": "Updating a contact.",
     "read_skill": "Reading one of my skills.",
+    "use_tools": "Getting a few more tools out.",
     "write_skill": "Writing a skill for myself.",
     "undo_skill": "Putting that skill back.",
     "run_script": "Running one of my scripts.",
@@ -1192,6 +1193,9 @@ def _reply(transcript: str) -> None:
             {"role": "system", "content": _system_message()},
             *_recent_history_messages(),
         ]
+    # Which tool groups ship this turn (#9): picked from what was said, sticky for the job.
+    groups = tools.open_groups("" if _resuming else transcript, new_job=not _resuming)
+    ui.note("tools: core + " + (", ".join(sorted(groups)) or "nothing else"))
     # "Let me think..." is for the start of a job; a continuation goes straight on.
     stall_played = _resuming
     last_content: list[str] = []
@@ -1217,7 +1221,8 @@ def _reply(transcript: str) -> None:
 
     for turn_i in itertools.count():
         # Once the budget is spent, drop tools so the model is forced to answer in text.
-        tools_arg = tools.TOOLS_SCHEMA if budget_used < tools.MAX_TOOL_CALLS else None
+        tools_arg = (tools.schema_for(tools.active_groups())
+                     if budget_used < tools.MAX_TOOL_CALLS else None)
         tool_calls: dict[int, dict] = {}
         content_buf: list[str] = []
         spoken: list[str] = []
@@ -1563,6 +1568,7 @@ def _on_sleep_or_exit() -> None:
     global _history, _resumes, _resume_blocked, _seeded_task
     _resumes, _resume_blocked = 0, False
     tools.drop_task(forget=True)  # set_task is session-scoped; the task list is kept
+    tools.reset_groups()          # tool groups stick for a job, never past sleep
     _seeded_task = ""
     if not _history:
         return
@@ -1724,7 +1730,7 @@ def _slash_model(arg: str) -> None:
         return
     # Local skips the tools: a cold CPU prefill of the schemas is ~85 s.
     why = llm.probe(choice.base_url, choice.model, choice.reasoning,
-                    None if choice.provider == "local" else tools.TOOLS_SCHEMA)
+                    None if choice.provider == "local" else tools.schema_for())
     if why:
         ui.error(f"can't switch to {choice.ref}", why, "still on " + active)
         return
@@ -2486,8 +2492,9 @@ def main() -> int:
     # prompt + tool schemas are ~4.4k tokens = ~85 s of CPU prefill, which
     # would blow the 60 s stream timeout on the first fallback turn; warm, a
     # fallback turn only re-reads the changed tail (clock line + memory, ~12 s).
+    # Core tools only (#9): a turn with more groups on re-reads the tool block.
     threading.Thread(target=llm.warm_fallback,
-                     args=(_system_message(), tools.TOOLS_SCHEMA),
+                     args=(_system_message(), tools.schema_for()),
                      name="llm-warm", daemon=True).start()
     typing = keys.start()
     watching = mailwatch.start()
