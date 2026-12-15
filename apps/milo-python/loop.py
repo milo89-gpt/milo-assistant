@@ -171,6 +171,8 @@ TOOL_LABEL_TEXTS: dict[str, str] = {
     "write_skill": "Writing a skill for myself.",
     "undo_skill": "Putting that skill back.",
     "run_script": "Running one of my scripts.",
+    "check_script": "Checking on my script.",
+    "stop_script": "Stopping my script.",
     "pbi_mcp": "Checking Poop Busters.",
 }
 _STALL_AUDIO = None
@@ -319,6 +321,15 @@ MAIL_NUDGE = (
     "reply is verified sent, and it can span several rounds and quiet resumes. If I'm "
     "interrupted or run out of steps first, I'll pick it back up, so don't clear it "
     "early.)")
+
+# A script that went to the background has ended (skills.take_finished). It
+# comes as the next turn's message, never in the system prompt, so the cached
+# prompt prefix stays the same.
+JOB_NUDGE = (
+    "(A script I started earlier has ended. This is not my friend speaking.\n"
+    "{notes}\n"
+    "I tell my friend what came of it in a sentence or two, and carry on if it was "
+    "part of my task.)")
 
 # ------------------------------------------------------------------------- #
 # Meeting mode
@@ -656,12 +667,6 @@ def _system_message() -> str:
     skill_block = skills.prompt_block()
     if skill_block:
         parts.append(skill_block)
-    
-    # Background script status
-    script_status = skills.get_active_scripts_status()
-    if script_status:
-        parts.append(script_status)
-        
     parts.append(_context_line())
     if tools.tasks_line():
         parts[-1] += f" {tools.tasks_line()}"
@@ -672,17 +677,6 @@ def _system_message() -> str:
     if _memory_block:
         parts.append(_memory_block)
     return "\n\n".join(parts)
-
-def _check_scripts_and_wake() -> bool:
-    """Check if any background scripts just finished. If so, wake Milo."""
-    with skills._scripts_lock:
-        for pid, info in skills._active_scripts.items():
-            if info["finished"]:
-                # A script just finished - wake Milo up
-                # We just need to signal that he should wake
-                return True
-    return False
-
 
 
 def _recent_history_messages() -> list[dict]:
@@ -1558,6 +1552,13 @@ def _mail_turn(item: dict) -> None:
         _resume_blocked = _turn_interrupted or _turn_calls <= _turn_failed
 
 
+def _job_turn(notes: str) -> None:
+    """Scripts that went to the background have ended: one turn to report them."""
+    ui.blank()
+    ui.event("script finished", detail=notes.splitlines()[0])
+    reply(JOB_NUDGE.format(notes=notes))
+
+
 def _on_sleep_or_exit() -> None:
     """Drain `_history` into a memory summary. Called at sleep + at loop exit."""
     global _history, _resumes, _resume_blocked, _seeded_task
@@ -1610,6 +1611,12 @@ def capture_and_transcribe(*, onset_timeout: float | None = None,
     return transcript
 
 
+# One wake event for both kinds of background news: a script job that ends in
+# the background sets mailwatch's `arrived`, so next_input's clear-then-take
+# order and its soft_stop cover finished jobs too.
+skills.job_done = mailwatch.arrived
+
+
 def next_input(*, onset_timeout: float | None = None,
                take_mail: bool = False) -> tuple[str, object, bool] | None:
     """The next thing his friend said or typed: ``(kind, text, echoed)``.
@@ -1619,8 +1626,9 @@ def next_input(*, onset_timeout: float | None = None,
     None means `onset_timeout` passed with nothing said and nothing typed.
 
     With ``take_mail`` (main() only, never the consent prompt), kind can also be
-    "mail", with a mailwatch item in place of the text. Mail waits while the
-    line has text, and only ends a capture between utterances (soft_stop).
+    "mail", with a mailwatch item in place of the text, or "job", with the notes
+    for scripts that ended in the background. Both wait while the line has
+    text, and only end a capture between utterances (soft_stop).
 
     Typing stops listening: the first keystroke cuts any in-flight capture
     short (its audio is dropped), and nothing is captured while the line has
@@ -1649,6 +1657,9 @@ def next_input(*, onset_timeout: float | None = None,
                 return "mail", mailwatch.inbox.get_nowait(), False
             except Empty:
                 pass
+            notes = skills.take_finished()
+            if notes:
+                return "job", "\n".join(notes), False
         try:
             t = capture_and_transcribe(onset_timeout=onset_timeout,
                                        stop=keys.changed, hold=keys.busy,
@@ -2505,23 +2516,18 @@ def main() -> int:
                 # 1. Check for queued mail
                 got = next_input(take_mail=True)
                 if got is None:
-                    # 2. Check if any background scripts just finished to wake him
-                    if _check_scripts_and_wake():
-                        ui.event("Background process finished")
-                        _mark_wake()
-                        counters.mark_session()
-                        awake = True
-                        # Trigger a turn to let him report on the script
-                        reply("A background script has finished. Check your status.")
-                        continue
                     continue
                 kind, transcript, echoed = got
-                if kind == "mail":
-                    # Mail from a contact wakes him; the announcement is the chime.
+                if kind in ("mail", "job"):
+                    # Mail from a contact, or a script of his that ended, wakes him;
+                    # the announcement (or his report) is the chime.
                     _mark_wake()
                     counters.mark_session()
                     awake = True
-                    _mail_turn(transcript)
+                    if kind == "mail":
+                        _mail_turn(transcript)
+                    else:
+                        _job_turn(transcript)
                     continue
                 # Typing is unambiguous intent: no wake word needed, no chime.
                 typed = kind == "typed"
@@ -2573,7 +2579,8 @@ def main() -> int:
                 # Something already waiting (a half-typed line, queued mail) goes
                 # first; his friend jumps in mid-turn with Space or Enter.
                 resuming = _can_resume(tools.get_task(), _resumes, _resume_blocked)
-                if resuming and not keys.busy() and mailwatch.inbox.empty():
+                if (resuming and not keys.busy() and mailwatch.inbox.empty()
+                        and skills.finished.empty()):
                     _resume_task()
                     continue
                 ui.status(f"listening - {_awake_timeout_s:.0f}s to sleep")
@@ -2591,6 +2598,9 @@ def main() -> int:
                 kind, transcript, echoed = got
                 if kind == "mail":
                     _mail_turn(transcript)
+                    continue
+                if kind == "job":
+                    _job_turn(transcript)
                     continue
                 if not transcript:
                     # VAD fired but whisper got nothing - stay awake, timer resets.

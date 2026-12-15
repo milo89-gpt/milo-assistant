@@ -654,12 +654,36 @@ markdown steps) and optionally `scripts/*.py`.
   whichever `count.*` the skill has. **PowerShell is deliberately absent**: the
   machine's policy is Restricted, and the user chose not to override it with
   `-ExecutionPolicy Bypass` (2026-10-10). Argv list (no shell), cwd = the skill
-  folder, stdin closed, `SCRIPT_TIMEOUT_S` (30) wall clock for the script
-  alone, output capped at `MAX_SCRIPT_OUTPUT`. The environment is **built from
+  folder, stdin closed. The environment is **built from
   scratch**, not filtered: `llm._load_dotenv` put every API key into
   `os.environ`, and none of them reach a script. `MILO_DOCS_DIR` is passed so
   scripts find the desktop. Only `.py` gets a `compile()` check on write;
   scripts are written as UTF-8 bytes with LF line endings (Bash breaks on CRLF).
+- **The result comes back in the same step; long runs become jobs.** Every
+  run is a job with its own id (`j1`, `j2`, ... never the pid, which Windows
+  reuses), counting on from the highest log on disk so a restart never
+  overwrites one. `run_script` waits up to `SCRIPT_WAIT_S` (20). Done by then:
+  the result is the bare output for exit 0, or "failed with exit code N" plus
+  output. Still running: "still running ... as job jN" plus the output so far,
+  and the script carries on in the background. `check_script(job)` returns its
+  status and only the output since the last look; `stop_script(job)` ends it
+  **and its child processes** (`taskkill /T /F /PID` on Windows, the process
+  group on POSIX, `proc.kill()` if that fails). Every script is killed at
+  `SCRIPT_MAX_S` (600) and the result says so. Output in a result is cut to
+  `MAX_SCRIPT_OUTPUT` (4000): the first `SCRIPT_HEAD_CHARS` (1500) and the end,
+  with a marker naming the log. The **full output is always on disk** in
+  `data/script_runs/<job>.log`; the tool result is only a cut of it.
+- **Finished jobs never touch the system prompt.** A job that went to the
+  background is queued on `skills.finished` when it ends, and the wake event is
+  mailwatch's own `arrived` (loop points `skills.job_done` at it), so it wakes
+  him and ends a capture between utterances exactly like mail.
+  `next_input(take_mail=True)` returns `("job", notes, False)` and main runs
+  one turn with `JOB_NUDGE` as the message. Each end is told once: a job whose
+  end he already saw with `check_script` or `stop_script` isn't announced. The
+  prompt prefix stays the same, which the local fallback's cache relies on.
+  The job runner (`start_job` / `job_report` / `get_job`) has no approval gate
+  of its own, for reuse by the skill builder and scheduled work; its API is in
+  the `skills.py` docstring.
 - **Running a script needs his friend's okay, enforced in code.**
   `skills.run_script` refuses unless the script's key
   (`Skills/<skill>/scripts/<file>`) is in `data/script_allowlist.json` or was
@@ -674,21 +698,29 @@ markdown steps) and optionally `scripts/*.py`.
   as a failed call, so a resume or a new round doesn't re-ask straight away.
   `keys.speaking` is cleared during the wait, so Enter submits instead of
   interrupting.
-- **Re-approval on change**: `write_skill` drops a script's allowlist entry
-  every time it writes that script, *before* writing, so a failed allowlist
-  update writes nothing. `undo_skill` drops it for every script it swaps. An
-  unreadable allowlist counts as empty, so he asks every time.
-  Notepad edits are **not** caught, because the entry is a bare `true`, not a
-  content hash.
+- **Approval follows the code.** An allowlist entry is the `sha256` of the
+  script's bytes when it was okayed, and a one-time yes holds the hash too.
+  `is_allowed` and `run_script` re-hash the file, so any edit, Notepad
+  included, needs a new okay, and so does an edit between the yes and the run
+  ("has changed since my friend okayed it"). Entries from before the hashes
+  (a bare `true`) okayed no particular code, so they count as unapproved once:
+  one warning line says why, and the next "always" stores a hash.
+  `write_skill` still drops a script's entry every time it writes that script,
+  *before* writing, so a failed allowlist update writes nothing. `undo_skill`
+  drops it for every script it swaps. An unreadable allowlist counts as empty,
+  so he asks every time.
 - **Audit log**: `data/script_audit.log`, append-only, one tab-separated line
-  per event: `timestamp, action, skill, script, result, exit code, pid`. The
-  actions are `CREATE` (every script `write_skill` writes) and `EXEC` (results
-  `success` / `failure` / `timeout` / `denied` / `no-answer`). Fields that don't
-  apply are `-`. It never raises.
+  per event: `timestamp, action, skill, script, result, exit code, pid, job`.
+  The actions are `CREATE` (every script `write_skill` writes) and `EXEC`
+  (results `success` / `failure` / `timeout` / `stopped` / `denied` /
+  `no-answer`), written when the run ends. Fields that don't apply are `-`. It
+  never raises.
 
 ⚠️ **What that does not cover.** An approved script is still Milo's own code
 running as the Windows user. It can read, write, or delete anything that user
-can and reach the network, and the timeout only stops the process it started.
+can and reach the network. The ceiling and `stop_script` end the process tree,
+but a child that escapes the tree (detached, or whose parent already exited) can
+outlive them.
 `.prev` undoes the skill's files, not what a script did. The okay is a yes to
 *run* the script, not a review of its code; "always" means every later run of
 that file until it's rewritten.
@@ -703,16 +735,21 @@ skill-creator role — what Milo reads before `write_skill`). Measured
 for flipping a coin" both go straight to `read_skill`; "how many words are in
 X" goes to `check_files` first.
 
+Both job tools are labelled in `TOOL_LABEL_TEXTS` ("Checking on my script.",
+"Stopping my script.").
+
 `/skills` lists them (with `script` / `prev` flags), `/skills show <name>`
 prints a body, `/skills undo <name>` swaps. `check_health`'s Activity line adds
 skill script runs once there are any; `counters.SKILL_RUN_FAIL` is in
 `ERROR_KEYS`.
 
 Smoke: `_smoke_skills.py` (offline; redirects `docs.DOCS_DIR`,
-`skills.ALLOWLIST_FILE`, and `skills.AUDIT_LOG` to temp dirs and asserts the
-real ones are untouched; runs real script subprocesses; asserts `GROQ_API_KEY`
-never reaches one; covers the approval gate, re-approval on rewrite/undo, the
-audit format, the interpreter map, and `_parse_consent`). The spoken/typed
+`skills.ALLOWLIST_FILE`, `skills.AUDIT_LOG`, and `skills.RUNS_DIR` to temp dirs
+and asserts the real ones are untouched; runs real script subprocesses; asserts
+`GROQ_API_KEY` never reaches one; covers the approval gate and its hashes,
+re-approval on rewrite/undo/hand edit, the audit format, the interpreter map,
+the returned result, jobs (check, stop with a child process, the ceiling, the
+once-only finished note through `next_input`), and `_parse_consent`). The spoken/typed
 prompt itself is by-hand only.
 
 ## Documents
