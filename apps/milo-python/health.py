@@ -229,6 +229,15 @@ def _render_skill_runs(stats: dict) -> str:
             + (f" ({fail} failed)" if fail else ""))
 
 
+def _render_rate_waits(stats: dict) -> str:
+    """Tail for the Activity line: rate limits waited out in a task instead of
+    dropping to the local model. Empty until one happens."""
+    waits = stats.get("llm_rate_wait", 0)
+    if not waits:
+        return ""
+    return f", and I've waited out {_plural(waits, 'rate limit')} mid-task"
+
+
 def _count_word(n: int) -> str:
     return _WORDS.get(n, str(n))
 
@@ -628,6 +637,7 @@ def _stats() -> dict:
         "tool_calls": counters.session(counters.TOOL_CALLS),
         "skill_runs": counters.get(counters.SKILL_RUNS),
         "skill_run_fail": counters.get(counters.SKILL_RUN_FAIL),
+        "llm_rate_wait": counters.get(counters.LLM_RATE_WAIT),
         "transcripts": counters.session(counters.STT_TRANSCRIPTS),
         "llm_requests": counters.get(counters.LLM_REQUESTS),
         "llm_rate_limit": counters.get(counters.LLM_RATE_LIMIT),
@@ -880,7 +890,7 @@ def render(snap: dict) -> str:
         "Network: " + _render_network(snap.get("network", {})),
         f"Activity: {_plural(stats.get('turns', 0), 'turn')} and "
         f"{_plural(stats.get('tool_calls', 0), 'tool call')} since I woke up"
-        + _render_skill_runs(stats) + ".",
+        + _render_skill_runs(stats) + _render_rate_waits(stats) + ".",
         "Overall: " + _render_overall(snap),
     ]
     return "\n".join(lines)

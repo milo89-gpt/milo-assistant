@@ -119,6 +119,139 @@ def _check_retry() -> None:
         llm.FALLBACK_BASE_URL = real_fallback
 
 
+def _check_patient_wait() -> None:
+    """Offline: in a task (patient) a per-minute 429 is waited out on Groq.
+
+    A fake clock stands in for time.sleep: Groq answers 429 until 20 faked
+    seconds have passed, then 200. Patient mode waits the whole Retry-After and
+    stays on Groq; conversation (impatient) still caps at RETRY_WAIT_CAP_S and
+    falls back to local. A per-day 429 is never waited on, and a stop signal
+    during the wait ends it at once without touching the fallback.
+    """
+    print("\n[smoke] -- patient rate-limit wait (offline) --")
+    real = (llm.requests.post, llm.time.sleep, llm.BASE_URL, llm.FALLBACK_BASE_URL,
+            llm.RETRY_WAIT_CAP_S, llm.ui.warn, llm.ui.status)
+    llm.BASE_URL = "https://groq.invalid/openai/v1"
+    llm.FALLBACK_BASE_URL = "http://127.0.0.1:8080/v1"
+    llm.RETRY_WAIT_CAP_S = 8.0
+    clock = [0.0]
+    urls: list[str] = []
+    warns: list[str] = []
+    statuses: list[str] = []
+    daily_body = {"error": {"message": "Rate limit reached for model `openai/gpt-oss-120b` "
+                            "on tokens per day (TPD): Limit 200000, Used 199500, "
+                            "Requested 3700. Please try again in 7m3.5s.",
+                            "type": "tokens", "code": "rate_limit_exceeded"}}
+
+    def fake_sleep(s: float) -> None:
+        clock[0] += s
+
+    def per_minute(url, **kw):
+        """429 with Retry-After: 20 until the fake clock reaches 20 s."""
+        urls.append(url)
+        if "groq" in url and clock[0] < 20.0:
+            return _fake_response(429, retry_after="20", body={"error": {
+                "message": "Rate limit reached ... on tokens per minute (TPM)"}})
+        return _fake_response(200, body={"ok": True})
+
+    def per_day(url, **kw):
+        urls.append(url)
+        if "groq" in url:
+            return _fake_response(429, retry_after="20", body=daily_body)
+        return _fake_response(200, body={"ok": True})
+
+    def too_long(url, **kw):
+        urls.append(url)
+        if "groq" in url:
+            return _fake_response(429, retry_after=str(llm.TASK_WAIT_CAP_S + 30),
+                                  body={"ok": True})
+        return _fake_response(200, body={"ok": True})
+
+    def reset() -> None:
+        clock[0] = 0.0
+        urls.clear()
+        warns.clear()
+        statuses.clear()
+
+    groq = "https://groq.invalid/openai/v1/chat/completions"
+    local = "http://127.0.0.1:8080/v1/chat/completions"
+    try:
+        llm.time.sleep = fake_sleep
+        llm.ui.warn = lambda t: (warns.append(t), real[5](t))
+        llm.ui.status = lambda t: (statuses.append(t), real[6](t))
+
+        # patient mode retries Groq after a 20 s Retry-After
+        reset()
+        llm.requests.post = per_minute
+        llm.new_turn(patient=True)
+        waits0 = llm.counters.get(llm.counters.LLM_RATE_WAIT)
+        r = llm._post({"model": "m"})
+        assert r.status_code == 200
+        assert urls == [groq, groq], f"patient must stay on groq, got {urls}"
+        assert abs(clock[0] - 20.0) < 0.01, f"expected a 20 s wait, slept {clock[0]:.2f}"
+        assert any("waiting 20s for the rate limit" in s for s in statuses), statuses
+        assert llm.counters.get(llm.counters.LLM_RATE_WAIT) == waits0 + 1, \
+            "a patient wait must be counted for check_health"
+        print(f"[smoke] patient: waited {clock[0]:.0f}s, retried groq, no fallback")
+
+        # impatient (conversation) with the same header: 8 s cap, then local
+        reset()
+        llm.new_turn()
+        r = llm._post({"model": "m"})
+        assert r.status_code == 200
+        assert urls == [groq] * llm.RETRY_ATTEMPTS + [local], urls
+        assert abs(clock[0] - llm.RETRY_WAIT_CAP_S) < 0.01, clock[0]
+        print(f"[smoke] impatient: capped at {clock[0]:.0f}s, then local")
+
+        # patient, but the server asks for longer than TASK_WAIT_CAP_S: no wait, local
+        reset()
+        llm.requests.post = too_long
+        llm.new_turn(patient=True)
+        llm._post({"model": "m"})
+        assert urls == [groq, local] and clock[0] == 0.0, (urls, clock[0])
+        print("[smoke] patient: a wait past TASK_WAIT_CAP_S falls back at once")
+
+        # a per-day 429 falls back at once in both modes, with one status line
+        llm.requests.post = per_day
+        for patient in (True, False):
+            reset()
+            llm.new_turn(patient=patient)
+            r = llm._post({"model": "m"})
+            assert r.status_code == 200
+            assert urls == [groq, local], f"patient={patient}: {urls}"
+            assert clock[0] == 0.0, f"a daily cap must not be waited on ({clock[0]}s)"
+            assert len(warns) == 1 and "daily" in warns[0], warns
+        print(f"[smoke] daily cap: straight to local in both modes ({warns[0]!r})")
+
+        # a stop signal during the wait returns promptly, without the fallback
+        reset()
+        llm.requests.post = per_minute
+        llm.new_turn(patient=True, should_stop=lambda: clock[0] >= 1.0)
+        try:
+            llm._post({"model": "m"})
+        except llm.WaitInterrupted:
+            pass
+        else:
+            raise AssertionError("a stop during the wait must raise WaitInterrupted")
+        assert clock[0] < 1.5, f"the wait must end promptly, slept {clock[0]:.2f}s"
+        assert urls == [groq], f"an interrupted wait must not retry or fall back: {urls}"
+        print(f"[smoke] stop during the wait ended it after {clock[0]:.1f}s")
+
+        # a scheduled / quiet session turns patience on for every turn
+        reset()
+        llm.PATIENT = True
+        llm.new_turn()
+        r = llm._post({"model": "m"})
+        assert urls == [groq, groq] and r.status_code == 200, urls
+        print("[smoke] llm.PATIENT makes every turn patient")
+    finally:
+        (llm.requests.post, llm.time.sleep, llm.BASE_URL, llm.FALLBACK_BASE_URL,
+         llm.RETRY_WAIT_CAP_S, llm.ui.warn, llm.ui.status) = real
+        if hasattr(llm, "PATIENT"):
+            llm.PATIENT = False
+        llm.new_turn()
+
+
 def _check_fallback() -> None:
     """Offline: Groq fails twice -> local llama-server, sticky for the turn."""
     print("\n[smoke] -- fallback to local (offline) --")
@@ -250,6 +383,7 @@ def _check_forced_json() -> None:
 
 def main() -> int:
     _check_retry()
+    _check_patient_wait()
     _check_fallback()
     _check_config()
     _check_stream_text()
