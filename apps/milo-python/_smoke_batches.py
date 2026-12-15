@@ -7,6 +7,7 @@ touches tools._task).
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -356,6 +357,105 @@ check("same task again starts clean", tools.progress_line() == "")
 tools._tool_note_progress({"step": "y"})
 loop._on_sleep_or_exit()
 check("sleep forgets", tools._set_notes == {})
+
+print("== long job keeps early facts (#5) ==")
+summary_calls: list[list[dict]] = []
+
+
+def fake_facts(messages, **kw):
+    """Stands in for the summary request: pulls 'customer NNNN' out of the steps."""
+    summary_calls.append([dict(m) for m in messages])
+    text = " ".join(m["content"] for m in messages)
+    return {"facts": [f"The customer's id is {n}" for n in re.findall(r"customer (\d+)", text)][:1]}
+
+
+def long_results(name):
+    k = len(dispatched)
+    dispatch_result[0] = ("Found customer 4412 in the CRM, open order count 3." if k == 1 else
+                          f"Read page {k} of the report: " + "lorem ipsum dolor " * 12 + f"(page {k} ok)")
+
+
+def round_first(r: int) -> list[dict]:
+    return calls[(r - 1) * (N + 1)]["messages"]   # the first request of round r
+
+
+def carried_note(msgs: list[dict]) -> str:
+    return msgs[-2]["content"].split("\n(", 1)[1][:-1]   # "(...)" after the check-ins
+
+
+loop.chat_once_json = fake_facts
+reset("update the customer's records")
+on_dispatch[0] = long_results
+loop._friend_turn("go through the report and update the records")
+r6 = round_first(6)
+check("4412 still sent in round 6", any("4412" in (m.get("content") or "") for m in r6),
+      carried_note(r6)[:300])
+check("carried note under the cap", len(carried_note(r6)) <= loop.TASK_LOG_MAX_CHARS,
+      len(carried_note(r6)))
+last_note = carried_note(round_first(B))
+check("still under the cap in the last round", len(last_note) <= loop.TASK_LOG_MAX_CHARS,
+      len(last_note))
+check("the newest step is kept word for word", f"(page {(B - 1) * N} ok)" in last_note,
+      last_note[-200:])
+check("summary is small: no system prompt, no tools",
+      summary_calls and all(len(c) == 1 and c[0]["role"] == "user" for c in summary_calls),
+      summary_calls[:1])
+check("summary only at round boundaries", 0 < len(summary_calls) < B, len(summary_calls))
+check("full job ran", len(dispatched) == B * N, len(dispatched))
+check("facts never reach _history",
+      all("customer's id" not in (m["content"] + m.get("trail", "")) for m in loop._history))
+script[0] = lambda i, offered: ("check_time", {}) if i % 2 == 0 else None
+before = len(calls)
+loop._resume_task()
+check("facts stick through a resume turn",
+      any("4412" in (m.get("content") or "") for m in calls[before]["messages"]))
+loop._friend_turn("something new")
+check("a new request starts with no facts", loop._run_facts == [], loop._run_facts)
+
+print("== summary failing falls back to the tail cut ==")
+
+
+def failing_facts(messages, **kw):
+    summary_calls.append(messages)
+    raise RuntimeError("429 rate limited")
+
+
+summary_calls.clear()
+loop.chat_once_json = failing_facts
+reset("update the customer's records")
+on_dispatch[0] = long_results
+loop._friend_turn("go through the report and update the records")
+check("job carries on", len(dispatched) == B * N and len(calls) == B * (N + 1),
+      (len(dispatched), len(calls)))
+check("summary was tried", len(summary_calls) > 0)
+last_note = carried_note(round_first(B))
+check("tail cut under the cap", len(last_note) <= loop.TASK_LOG_MAX_CHARS
+      and last_note.startswith("What I did so far: …"), last_note[:80])
+check("no facts", loop._run_facts == [])
+
+print("== compress_old on its own ==")
+items = [f"item {i} " + "y" * 40 for i in range(20)]
+facts, n = loop.compress_old(items, 300, ["Old fact"], lambda old: ["New fact", "old FACT"],
+                             facts_max=100)
+check("folds the oldest half", n == 10, n)
+check("dedupes by lowercase, old first", facts == ["Old fact", "New fact"], facts)
+check("fits: nothing folded", loop.compress_old(items[:2], 300, [], lambda old: ["x"]) == ([], 0))
+check("failure: nothing folded",
+      loop.compress_old(items, 300, ["a"], lambda old: 1 / 0) == (["a"], 0))
+facts, _ = loop.compress_old(items, 300, [f"fact {i}" for i in range(30)],
+                             lambda old: ["newest"], facts_max=60)
+check("facts capped, oldest dropped", len("; ".join(facts)) <= 60 and facts[-1] == "newest", facts)
+
+print("== trail keeps the end of a long result ==")
+item = loop._trail_item("search_mail", "{}", "Searched 40 threads from the last week " + "x" * 200
+                        + " and the invoice is INV-0093", False)
+check("head kept", "Searched 40 threads" in item, item)
+check("tail kept", "INV-0093" in item, item)
+check("short result untouched", loop._trail_item("a", "{}", "ok", False) == "a() -> ok")
+
+loop._history.clear()
+loop._on_sleep_or_exit()
+check("sleep forgets facts", loop._run_facts == [])
 
 reset()
 print("all OK")
