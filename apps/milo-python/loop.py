@@ -182,6 +182,7 @@ TOOL_LABEL_TEXTS: dict[str, str] = {
     "read_skill": "Reading one of my skills.",
     "use_tools": "Getting a few more tools out.",
     "write_skill": "Writing a skill for myself.",
+    "patch_skill": "Fixing part of a skill.",
     "undo_skill": "Putting that skill back.",
     "run_script": "Running one of my scripts.",
     "check_script": "Checking on my script.",
@@ -793,7 +794,9 @@ def _system_message() -> str:
     local server's prompt cache reuses everything in front of it.
     """
     parts = [SYSTEM_PROMPT]
-    skill_block = skills.prompt_block()
+    # Only an over-long list is reordered by the friend's last words.
+    said = next((m["content"] for m in reversed(_history) if m["role"] == "user"), "")
+    skill_block = skills.prompt_block(message=said)
     if skill_block:
         parts.append(skill_block)
     if _memory_block:
@@ -1262,7 +1265,7 @@ def _parse_consent(text: str | None) -> str | None:
     return None
 
 
-def _ask_consent(p: "skills.Pending") -> str | None:
+def _ask_consent(p: "skills.Pending | skills.TestOkay", verb: str = "run") -> str | None:
     """Listen for the answer, then fall back to a typed prompt. None = no answer.
 
     keys.speaking is cleared for the wait, so typed keys are drawn and Enter is
@@ -1284,7 +1287,7 @@ def _ask_consent(p: "skills.Pending") -> str | None:
                 return choice
         if not keys.start():   # no console: nothing to type into
             return None
-        ui.event(f"run {p.script} from {p.skill}?", detail="type y / n / a (always)")
+        ui.event(f"{verb} {p.script} from {p.skill}?", detail="type y / n / a (always)")
         end = time.monotonic() + CONFIRM_TYPED_S
         while (left := end - time.monotonic()) > 0:
             try:
@@ -1327,12 +1330,7 @@ def _confirm_script(raw_args: str) -> str | None:
                            cur["id"] if cur else None)
         return (f"Nobody is here to okay {p.script}, so I didn't run it. It waits until my "
                 "friend is here to say yes; I can tell my friend with tell_friend.")
-    try:
-        speak_streaming(iter([f"Should I run {stem} from {p.skill} now? Say yes, no, or always."]))
-    except Exception as e:
-        ui.warn(f"tts failed: {type(e).__name__}: {e}")
-    ui.stream_end()
-    choice = None if keys.interrupt.is_set() else _ask_consent(p)
+    choice = _ask_okay(p, "run")
     if choice in ("yes", "always"):
         skills.approve(p.key, always=choice == "always")
         if choice == "always":
@@ -1342,6 +1340,45 @@ def _confirm_script(raw_args: str) -> str | None:
     if choice == "no":
         return f"My friend said no, so I didn't run {p.script}."
     return f"I didn't get an okay to run {p.script}, so I didn't run it."
+
+
+def _ask_okay(p: "skills.Pending | skills.TestOkay", verb: str) -> str | None:
+    """Speak the question, then wait for "yes" / "no" / "always" (None: no answer)."""
+    stem = Path(p.script).stem.replace("-", " ").replace("_", " ")
+    try:
+        speak_streaming(iter([f"Should I {verb} {stem} from {p.skill} now? Say yes, no, or always."]))
+    except Exception as e:
+        ui.warn(f"tts failed: {type(e).__name__}: {e}")
+    ui.stream_end()
+    return None if keys.interrupt.is_set() else _ask_consent(p, verb)
+
+
+def _confirm_test(name: str, raw_args: str) -> bool:
+    """Before write_skill / patch_skill: the test run the change will make
+    needs the same okay as run_script, for the exact code it will run. The
+    change goes ahead either way (untested, it's saved as a draft). Returns
+    True if the test was refused, so the call counts as failed and a resume
+    doesn't ask again straight away."""
+    try:
+        args = json.loads(raw_args or "{}")
+    except ValueError:
+        return False
+    p = skills.test_pending(name, args)
+    if p is None:
+        return False
+    if selfwake.quiet():
+        # A quiet session (#7): nobody is here to okay the test, so no question
+        # and no wait. The change is saved untested, as a draft.
+        skills.refuse_test(p, "no-answer")
+        return True
+    choice = _ask_okay(p, "test")
+    if choice in ("yes", "always"):
+        skills.okay_test(p, always=choice == "always")
+        if choice == "always":
+            ui.status(f"{p.script} is always allowed once it's saved")
+        return False
+    skills.refuse_test(p, "denied" if choice == "no" else "no-answer")
+    return True
 
 
 def _spends_budget(names: list[str], free_used: int) -> bool:
@@ -1664,6 +1701,8 @@ def _reply(transcript: str) -> None:
             # A script asks first, before anything is dispatched. A refusal
             # counts as failed so a resume or a new round doesn't re-ask at once.
             refused = _confirm_script(args) if name == "run_script" else None
+            test_refused = (name in ("write_skill", "patch_skill")
+                            and refused is None and _confirm_test(name, args))
             if refused is not None:
                 result, failed = refused, True
             else:
@@ -1688,7 +1727,7 @@ def _reply(transcript: str) -> None:
                 dispatch_t.join()
                 result = holder.get("result", "")
                 failed = (counters.get(counters.TOOL_ERRORS) > errors_before
-                          or result.startswith(f"Tool {name!r} failed"))
+                          or result.startswith(f"Tool {name!r} failed") or test_refused)
             ui.result(result, failed=failed)
             # A failure counts against the plan's next step; the second one says
             # so right in the result, before he can try it a third time.
@@ -1814,6 +1853,7 @@ def _friend_turn(transcript: str) -> None:
     (#12); otherwise a question still waiting on his friend is said first."""
     global _resumes, _resume_blocked
     _resumes = 0
+    skills.reset_fix_tries()   # he stopped to ask; his friend's answer gives him new tries
     # Print current local time as a timestamp in the UI (not spoken)
     ui.note(f"[{datetime.now().strftime('%I:%M %p')}]")
     raised = None
@@ -2499,7 +2539,7 @@ SLASH_HELP = [
     "  /m - start or stop a meeting (other lines typed in one become notes)",
     "  /model [n|name|list|reset] - which model I think with",
     "  /voice [n|name|reset] - which voice I speak with (3 ElevenLabs, 3 Kitten)",
-    "  /skills [show|undo <name>] - my skills, from the Skills folder on the desktop",
+    "  /skills [stats|show|undo <name>] - my skills, from the Skills folder on the desktop",
     "  /memory [words] - my whole system prompt, or search my older memories",
     "  /health - my vitals, printed instead of read aloud",
     "  /tasks - my task list, with each plan and where I am in it",
@@ -2544,31 +2584,42 @@ def _slash_memory(arg: str) -> None:
 
 
 def _slash_skills(arg: str) -> None:
-    """/skills: list, show <name>, undo <name>. Never spoken."""
+    """/skills: list, stats, show <name>, undo <name>. Never spoken."""
     sub, _, name = arg.partition(" ")
     sub, name = sub.lower(), name.strip()
     if not sub:
         found = skills.scan()
         ui.event(f"{len(found)} skills", detail=f"desktop/{skills.SKILLS_REL}")
         for s in found:
-            flags = [f for f, on in (("script", s.scripts), ("prev", s.has_prev)) if on]
+            flags = [f for f, on in (("script", s.scripts), ("prev", s.has_prev),
+                                     ("draft", s.draft), ("needs repair", s.needs_repair)) if on]
             ui.result(f"{s.name}  {ui.SEP} {s.description}"
                       + (f"  [{', '.join(flags)}]" if flags else ""))
         if not found:
             ui.result(f"none yet - make a folder with a SKILL.md in desktop/{skills.SKILLS_REL}, "
                       "or ask me to write one")
         else:
-            ui.result("/skills show <name>  /skills undo <name>")
+            ui.result("/skills stats  /skills show <name>  /skills undo <name>")
+        return
+    if sub == "stats":
+        record = skills.stats()
+        found = skills.scan()
+        ui.event(f"{len(found)} skills", detail="uses, script passes / fails, last used")
+        for s in found:
+            st = record.get(s.name) or {}
+            ui.result(f"{s.name}  {ui.SEP} {st.get('uses', 0)} uses, {st.get('passes', 0)} passes, "
+                      f"{st.get('fails', 0)} fails, last used {st.get('last_used') or 'never'}"
+                      + s.flags)
         return
     try:
         if sub == "show" and name:
             ui.event(f"skill {name}")
-            ui.block(skills.read(name))
+            ui.block(skills.read(name, count=False))
         elif sub == "undo" and name:
             swapped = skills.undo(name)
             ui.event(f"skill {name} {ui.SEP} restored {', '.join(swapped)}")
         else:
-            ui.warn("try /skills, /skills show <name>, or /skills undo <name>")
+            ui.warn("try /skills, /skills stats, /skills show <name>, or /skills undo <name>")
     except (skills.SkillsError, docs.DocsError) as e:
         ui.warn(str(e))
 
