@@ -122,7 +122,12 @@ try:
             ("email Sam the route list", {"mail", "files", "contacts"}, {"health"}),
             ("tidy my desktop files into folders", {"files"}, {"mail", "health"}),
             ("is Sam around this week", {"contacts"}, set()),   # a contact's name
-            ("then use pbi_mcp", {"business"}, set())]:         # a tool's own name
+            ("then use pbi_mcp", {"business"}, set()),          # a tool's own name
+            # the groups the merged PRs added (integration wiring)
+            ("remind me at 3pm to call Sam", {"schedule"}, {"health"}),
+            ("what did we talk about yesterday", {"past"}, {"mail"}),
+            ("open that link and read the article", {"web"}, set()),
+            ("wake_me in an hour", {"schedule"}, set())]:
         got = tools.pick_groups(said)
         ok = want <= got and not (got & unwanted)
         print(f"  {'OK ' if ok else 'BAD'} picks {said!r:35s} -> {sorted(got)}")
