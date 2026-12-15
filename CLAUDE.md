@@ -112,7 +112,8 @@ check lives in `llm.configured()`, called from `main()`.
 | `apps/milo-python/contacts.py` | Milo's own contact book: one SQLite file at `data/contacts.db`, four fields (email is a list, in `contact_emails`), tiered name resolution, no delete. Stdlib only and imports nothing from the project. See [Contacts](#contacts). |
 | `apps/milo-python/auth_gmail.py` | One-time interactive OAuth bootstrap. Run by hand once → writes `token.json`. |
 | `apps/milo-python/memory.py` | SQLite hot tier + Chroma cold tier + llama-server embeddings. |
-| `apps/milo-python/memory_writer.py` | Conversation → JSON summary → cold (auto-promote ≥ 0.75). |
+| `apps/milo-python/memory_writer.py` | Conversation → JSON summary → cold (auto-promote ≥ 0.75). The same call also returns `session_line` for the session log; it is never stored as memory. |
+| `apps/milo-python/sessions.py` | Milo's session log: one row per time he was awake (start, end, trigger, task, turns, steps, requests, ending, a first-person summary). `open` on wake, `close` at sleep, `prompt_block` for the "Earlier:" lines, `search` / `on_day` / `recent` for `my_sessions` and `/sessions`. Stdlib + `counters` + `ui` only. A log, not memory: nothing decays; rows past `SESSIONS_KEEP_DAYS` (90) are pruned. |
 | `apps/milo-python/_smoke*.py` | Smoke tests for each phase/module. Run after touching the corresponding module. |
 | `client_secret_*.json`, `token.json` | Gmail OAuth secrets at repo root. Git-ignored — never commit. |
 | `.env` | Repo-root `KEY=VALUE` file holding `GROQ_API_KEY` (and optional `MILO_LLM_*` overrides). Loaded by `llm._load_dotenv()`. Git-ignored — never commit. |
@@ -124,6 +125,7 @@ check lives in `llm.configured()`, called from `main()`.
 | `data/contacts.db` | SQLite contact book. A separate file from `memory.db` on purpose, and ships with one seeded contact. See [Contacts](#contacts). |
 | `data/tasks.db` | SQLite task store (`tasks.py`: `tasks`, `steps`, `meta`). Replaced `data/tasks.json`, which is read once on first start and kept as `tasks.json.migrated`. See [Working task and tool trail](#working-task-and-tool-trail-long-tool-runs). |
 | `data/last_wake` | Epoch float of the last wake, for the temporal context line. Git-ignored. |
+| `data/sessions.db` | SQLite session log (`sessions.py`). Separate file from `memory.db`. Git-ignored. |
 | `data/model` | The `/model` pick as one `provider/id` line. Git-ignored. |
 | `data/chroma/` | Chroma persistent dirs for `hot_memories` and `cold_memories` collections. |
 | `start-llama-server.cmd` | Chat llama-server on 8080. **Kept as the local fallback** — not started in the normal Groq flow. |
@@ -1984,6 +1986,10 @@ intentionally a separate file.
   most likely to drift. `python -c "import loop"` is the fastest import-cycle
   check. To eyeball the phrasing, drive the loop — the rendering only really
   reads right at a real terminal width.
+- After touching `sessions.py`, `_mark_wake`, `_on_sleep_or_exit`, the
+  memory writer's `session_line`, `my_sessions` or `/sessions`, run
+  `_smoke_sessions.py` (offline; redirects `sessions.DB_PATH` to a temp dir and
+  fakes the memory writer's LLM call and memory store).
 - **When adding a tool**, three places need the name: `TOOLS_SCHEMA`,
   `_HANDLERS`, and `loop.TOOL_LABEL_TEXTS`. A missing label is silently skipped
   at play time rather than raising. `_smoke.py`'s `== tool wiring ==` block
