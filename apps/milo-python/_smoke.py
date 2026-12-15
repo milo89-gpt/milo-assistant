@@ -5,6 +5,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import loop, listen, stt, llm, speak, tools  # noqa: F401
 
+# Never Milo's real stores: the task tools (#1) and the contact-name group pick (#9)
+# open them. On Windows these paths are the live data.
+import tempfile as _tempfile
+from pathlib import Path as _Path
+import contacts, history, memory, sessions, tasks  # noqa: E401
+_SANDBOX = _Path(_tempfile.mkdtemp(prefix="milo-smoke-"))
+tasks.DB_PATH, sessions.DB_PATH = _SANDBOX / "tasks.db", _SANDBOX / "sessions.db"
+history.DB_PATH, contacts.DB_PATH = _SANDBOX / "history.db", _SANDBOX / "contacts.db"
+memory.SQLITE_PATH, memory.CHROMA_DIR = _SANDBOX / "memory.db", _SANDBOX / "chroma"
+loop.LAST_WAKE_FILE = _SANDBOX / "last_wake"
+
 print("== has_wake_word ==")
 cases = [
     ("Milo, what time is it?", True),

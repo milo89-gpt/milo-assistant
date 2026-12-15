@@ -43,6 +43,8 @@ REAL_SESSIONS = sessions.DB_PATH
 REAL_SESSIONS_STAT = REAL_SESSIONS.stat().st_mtime_ns if REAL_SESSIONS.exists() else None
 sessions.DB_PATH = _TMP / "sessions.db"
 loop.LAST_WAKE_FILE = _TMP / "last_wake"
+import history  # noqa: E402
+history.DB_PATH = _TMP / "history.db"   # sleep indexes the session's words (#15)
 loop._MEMORY_OK = False
 
 UTC = timezone.utc

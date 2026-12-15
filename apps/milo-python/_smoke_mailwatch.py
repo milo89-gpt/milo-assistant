@@ -26,6 +26,8 @@ import mailwatch
 
 _TMP = Path(tempfile.mkdtemp(prefix="milo-mailwatch-smoke-"))
 contacts.DB_PATH = _TMP / "contacts.db"
+import tasks  # noqa: E402
+tasks.DB_PATH = _TMP / "tasks.db"   # a mail turn parks and restores tasks (#1, #12)
 KNOWN = contacts.SEED["email"]
 
 

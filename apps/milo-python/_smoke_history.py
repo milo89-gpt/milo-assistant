@@ -17,7 +17,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import loop
 import tools
-tools.TASKS_FILE = Path(tempfile.mkdtemp()) / "tasks.json"   # never the real list
+# Never the real stores. (This said tools.TASKS_FILE, which #1 replaced with
+# tasks.db, so the real task list was being written.)
+import contacts
+import history
+import memory
+import sessions
+import tasks
+_SANDBOX = Path(tempfile.mkdtemp(prefix="milo-history-fold-"))
+tasks.DB_PATH, sessions.DB_PATH = _SANDBOX / "tasks.db", _SANDBOX / "sessions.db"
+history.DB_PATH, contacts.DB_PATH = _SANDBOX / "history.db", _SANDBOX / "contacts.db"
+memory.SQLITE_PATH, memory.CHROMA_DIR = _SANDBOX / "memory.db", _SANDBOX / "chroma"
+loop.LAST_WAKE_FILE = _SANDBOX / "last_wake"
 
 
 def check(label: str, cond: bool, detail: object = "") -> None:
