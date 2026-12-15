@@ -235,8 +235,72 @@ check("/tasks runs", loop._slash_command("/tasks") is None)
 for k in (3, 4, 5):
     tools._tool_note_progress({"step": str(k)})
 check("all done", tools.progress_line().startswith("Plan: all 5 steps done."), tools.progress_line())
-check("a closed plan closes without a reason", tools._tool_set_task({"task": "", "result": "paid"})
+# Five done steps: since #11 the first close asks for one look first.
+check("a finished plan needs no reason (only the one look, #11)",
+      tools._tool_set_task({"task": "", "result": "paid"}).startswith("Not cleared. Before I call"))
+check("then it closes", tools._tool_set_task({"task": "", "result": "paid, it's in the bank app"})
       .startswith("Cleared"))
+
+print("== check before done ==")
+redirect()
+tools._last_tool = None
+tools._tool_set_task({"task": "sort the invoices into folders", "done_when": "every invoice is in a month folder"})
+for i in range(6):
+    tools._tool_note_progress({"step": f"moved batch {i}"})
+r = tools._tool_set_task({"task": "", "result": "sorted"})
+check("a six-step task: the first close asks for one look",
+      r.startswith("Not cleared. Before I call 'sort the invoices into folders' done, I take one look to check: "
+                   "every invoice is in a month folder.") and tools.get_task() == "sort the invoices into folders", r)
+r = tools._tool_set_task({"task": "", "result": "sorted; listed the folders, all 12 months there"})
+check("the second close goes through", r == "Cleared. Nothing in progress." and tools.get_task() == "", r)
+check("with his result as said", tasks.recent_done()[0]["result"] == "sorted; listed the folders, all 12 months there")
+
+tools._tool_set_task({"task": "rename two files"})
+tools._tool_note_progress({"step": "renamed a"})
+tools._tool_note_progress({"step": "renamed b"})
+check("a two-step task closes at once", tools._tool_set_task({"task": "", "result": "both renamed"})
+      == "Cleared. Nothing in progress.")
+
+real_send = tools._HANDLERS["send_email"]
+tools._HANDLERS["send_email"] = lambda a: "Sent to sam@example.com."
+tools._tool_set_task({"task": "email Sam the October total"})
+for i in range(5):
+    tools._tool_note_progress({"step": f"step {i}"})
+tools.dispatch("send_email", {"to": "sam@example.com"})
+tools._tool_note_progress({"step": "emailed Sam"})   # bookkeeping after it doesn't hide the proof
+r = tools._tool_set_task({"task": "", "result": "Sam has the total"})
+check("last step a successful send_email: closes at once", r == "Cleared. Nothing in progress.", r)
+check("the result says what was checked", tasks.recent_done()[0]["result"]
+      == "Sam has the total Checked: Sent to sam@example.com.", tasks.recent_done()[0]["result"])
+
+tools._HANDLERS["send_email"] = lambda a: "Not sent: no such address."
+tools._tool_set_task({"task": "email Ann the total"})
+for i in range(5):
+    tools._tool_note_progress({"step": f"step {i}"})
+tools.dispatch("send_email", {"to": "ann@example.com"})
+check("a send that didn't go out proves nothing", tools._tool_set_task({"task": "", "result": "sent"})
+      .startswith("Not cleared. Before I call"))
+tools._HANDLERS["send_email"] = real_send
+check("closed on the second try", tools._tool_set_task({"task": "", "result": "it never sent; told Ann"})
+      .startswith("Cleared"))
+tools._tool_set_task({"task": "back up the photos"})
+for i in range(4):
+    tools._tool_note_progress({"step": f"copied folder {i}"})
+r = tools._tool_set_task({"task": ""})
+check("a close without a result is refused by the store first", "say what came of it" in r, r)
+check("so the check is still asked once", tools._tool_set_task({"task": "", "result": "backed up"})
+      .startswith("Not cleared. Before I call 'back up the photos' done"))
+check("and the next close goes through", tools._tool_set_task({"task": "", "result": "backed up, 4 folders on the drive"})
+      .startswith("Cleared"))
+
+tools._tool_add_task({"tasks": ["tidy the downloads folder"]})
+for i in range(4):
+    tools._tool_note_progress({"step": f"moved {i}"})
+r = tools._tool_clear_tasks({"numbers": [1], "result": "tidy"})
+check("clear_tasks asks too, and leaves it open", "Before I call 'tidy the downloads folder' done" in r
+      and tools.get_task() == "tidy the downloads folder", r)
+check("then clears", tools._tool_clear_tasks({"numbers": [1], "result": "listed it: 4 folders, no loose files"})
+      == "Cleared 1. 0 left.")
 
 print("== a store from before plans gets the new columns ==")
 d = redirect()
