@@ -107,6 +107,7 @@ check lives in `llm.configured()`, called from `main()`.
 | `apps/milo-python/skills.py` | Milo's skills: `Skills/<name>/SKILL.md` (+ `scripts/*.py`) on the desktop. `scan` / `prompt_block` / `read` / `write` / `undo` / `run_script`. Imports only `docs`, `ui`, `counters`. See [Skills](#skills). |
 | `apps/milo-python/docs.py` | Milo's documents folder (desktop by default): `write_doc` / `list_files` / `read_doc` / `append_doc` / `make_folder` / `move_item` / `remove_folder`, plus the `resolve_in_dir` containment check. No overwrite, and nothing holding content is removed (only empty folders). |
 | `apps/milo-python/mail.py` | Gmail API wrapper: `send` / `fetch_recent` / `search`, auto-refreshing OAuth creds. |
+| `apps/milo-python/selfwake.py` | His own timers (`wake_me`, a schedule row with `kind = "self"`) and his "needs you" email (`tell_friend`), with every limit enforced in code: timers per day and their gap, one timer and one email per quiet session, emails per day, friend-only. Also what's waiting for his friend and matching an emailed answer back to its task. See [His own timers](#his-own-timers-and-the-needs-you-email). |
 | `apps/milo-python/mailwatch.py` | Polls Milo's inbox every 60 s and queues mail from contacts for an announced auto-reply. See [Mail watcher](#mail-watcher-auto-reply-to-contacts). |
 | `apps/milo-python/contacts.py` | Milo's own contact book: one SQLite file at `data/contacts.db`, four fields (email is a list, in `contact_emails`), tiered name resolution, no delete. Stdlib only and imports nothing from the project. See [Contacts](#contacts). |
 | `apps/milo-python/auth_gmail.py` | One-time interactive OAuth bootstrap. Run by hand once → writes `token.json`. |
@@ -115,7 +116,7 @@ check lives in `llm.configured()`, called from `main()`.
 | `apps/milo-python/sessions.py` | Milo's session log: one row per time he was awake (start, end, trigger, task, turns, steps, requests, ending, a first-person summary). `open` on wake, `close` at sleep, `prompt_block` for the "Earlier:" lines, `search` / `on_day` / `recent` for `my_sessions` and `/sessions`. Stdlib + `counters` + `ui` only. A log, not memory: nothing decays; rows past `SESSIONS_KEEP_DAYS` (90) are pruned. |
 | `apps/milo-python/_smoke*.py` | Smoke tests for each phase/module. Run after touching the corresponding module. |
 | `client_secret_*.json`, `token.json` | Gmail OAuth secrets at repo root. Git-ignored — never commit. |
-| `.env` | Repo-root `KEY=VALUE` file holding `GROQ_API_KEY` (and optional `MILO_LLM_*` overrides). Loaded by `llm._load_dotenv()`. Git-ignored — never commit. |
+| `.env` | Repo-root `KEY=VALUE` file holding `GROQ_API_KEY` (and optional `MILO_LLM_*` overrides, and `FRIEND_EMAIL`: his friend's address for meeting summaries and "needs you" email, read by `mail.friend_address()`; the default is in code). Loaded by `llm._load_dotenv()`. Git-ignored — never commit. |
 | `apps/llama.cpp/` | Vendored llama.cpp source/build. Large CMake tree — ignore for code search. |
 | `apps/whisper.cpp/` | Vendored whisper.cpp source/build. |
 | `web-search-main/` | TypeScript MCP server (DDG/Google search). **Not currently wired in** — see [Web search](#web-search) below. |
@@ -1034,8 +1035,8 @@ a redirected `DB_PATH` gets seeded too (which is useful — it's the only row wi
 all four fields populated).
 
 On CLAUDE.md's no-owner-name rule: it does **not** block the seed. That rule
-denies Milo an *owner*. Will Rice is already named in `loop.py` as
-`MEETING_EMAIL_TO`, i.e. as a correspondent, and the seeded note calls him a
+denies Milo an *owner*. Will Rice is already named in code as the meeting
+summary's recipient (`mail.friend_address()`), i.e. as a correspondent, and the seeded note calls him a
 friend — the exact category the rule contemplates. Don't cut the seed over it.
 
 **`_SCHEMA_READY` is a `set[str]` keyed by path, not memory.py's single bool.**
@@ -1059,10 +1060,10 @@ then closes the hole it opens: `list_contacts` gives names only, so Milo never
 guesses at a detail he wasn't given. Contact ids are **never mentioned in the
 prompt** and never appear in a tool result, so the model has no way to learn one.
 
-Flagged, not built: `loop.MEETING_EMAIL_TO` holds the same address as the seeded
-contact, and `send_email` resolving contact names is explicitly out of scope. If
-that ever lands, the two want one source of truth. Nothing in the contacts work
-changes `MEETING_EMAIL_TO`'s behavior — meeting mode still emails a literal.
+The meeting address is one setting now (#7): `mail.friend_address()`, from
+`FRIEND_EMAIL` in `.env`, defaulting to the address meeting mode always used, which
+is also the seeded contact's. Meeting mode, held reminders and the "needs you"
+email all read it. `send_email` resolving contact names is still out of scope.
 
 Smoke: `_smoke_contacts.py` (offline; redirects `contacts.DB_PATH` to a temp dir
 and asserts the real `data/contacts.db` is untouched, journals included).
@@ -1550,6 +1551,60 @@ script is one-shot and can't call Milo's tools. This version polls instead:
 Smoke: `_smoke_mailwatch.py` (offline; Gmail faked, contacts redirected to a
 temp dir).
 
+## His own timers and the "needs you" email
+
+`selfwake.py` (#7). Milo can come back to something later on his own, work with
+nobody there, and email his friend when he needs something.
+
+- **`wake_me(when, why, task_number?)`** puts a row on the schedule from #3 with
+  `kind = "self"` (same table, same thread, same queue; `list_schedule` shows it as
+  "My own timer"). `when` goes through `schedule.parse_when`. It needs a reason or
+  a task; with a reason while a task is current, the timer is tied to that task.
+- **A self-wake is a quiet session.** `loop._self_wake_turn` runs one turn off
+  `SELF_WAKE_NUDGE` with no chime, and `_silent` is on from the wake until he
+  sleeps (`_begin_quiet` / `_end_quiet`, the latter in `_on_sleep_or_exit`'s
+  `finally`, so a crash can't leave him mute). It is logged as a session with the
+  trigger `own_timer`, and the timer's reason leads its summary. An unfinished
+  task carries on through the resume path, still quiet. A meeting holds it like
+  a reminder (`_held_after_meeting` puts it back on the queue, out of the email);
+  while his friend is talking to him it waits (`_held_self`) until he's alone. A
+  timer missed while Milo was off isn't said at startup: it stays due and runs.
+- **`tell_friend(kind, subject, did, need, next)`**, only in a quiet session:
+  one email from his mailbox to his friend's address (never from the model),
+  subject "Milo needs you: ..." or "Milo finished: ..." with `[task N]`, body in
+  three parts (what I did, what I need, what I'll do next). Then he sleeps. A
+  "needs" email blocks the task as "waiting on my friend: ...".
+- **The leash, all in code** (`selfwake.py` constants): `SELF_WAKES_PER_DAY` 10,
+  `SELF_WAKE_MIN_GAP_MIN` 10 (from now and between his timers), one new timer per
+  quiet session, `NEED_EMAILS_PER_DAY` 5 (needs and done together, kept in the
+  task store's `meta`). Over a cap the tool refuses and says why. In a quiet
+  session `send_email` goes only to his friend unless the task is answering a
+  contact's email.
+- **No gist before sending.** `tell_friend` is a new exception to the
+  say-it-first rule, beside meeting mode and the mail turn: nobody is there to
+  hear it, and the email itself is the disclosure.
+- **Nobody to say yes:** in a quiet session `_confirm_script` doesn't ask or wait;
+  the script is denied as "no answer" and noted. A task blocked by three strikes
+  is noted too. If the session ends without an email, `selfwake.end_quiet` sends
+  one "needs you" email for those (still under the daily cap). An okay to run a
+  script is never taken from an email; it waits for his friend in person.
+- **What's waiting:** every email is kept, and the next time his friend wakes him
+  (or talks to him during a quiet session), `_friend_back` says it first: "While
+  you were away I ..., and I need ...". The tasks waiting on an answer are then
+  unblocked and put in front, since his friend is there to answer.
+- **An emailed answer:** a mail from his friend's address with `[task N]` in the
+  subject goes to `_answer_turn` instead of the contact-mail turn: the task is
+  current again and he carries on, quietly unless his friend is already talking
+  to him. `mailwatch` lets such a mail through even if the friend isn't a contact.
+- **Quiet hours** (`QUIET_FROM` 10 PM to `QUIET_TO` 7 AM): any wake he starts
+  himself is quiet (his timers always are; a finished background script then
+  too). Anything for his friend goes by email.
+- **His friend stays in charge:** "Milo, cancel your timers" (`CANCEL_TIMERS_RE`)
+  and `/timers [cancel]`; `cancel_schedule` works on them too. Space interrupts a
+  quiet turn like any other.
+
+Smoke: `_smoke_schedule.py` (its #7 sections; fake clock, mail faked).
+
 ## Meeting mode
 
 A dedicated state in `loop.py` for recording and summarizing meetings. Entered
@@ -1586,8 +1641,8 @@ Flow (`run_meeting_mode()`):
 4. On stop (or the `MEETING_MAX_S` safety cap), the worker flushes the last
    partial minute, then `_summarize_meeting` rolls all minutes into a final
    **Topics + Action Items** JSON summary.
-5. **Auto-emails** the final summary + appended minutes to `MEETING_EMAIL_TO`
-   (`william.rice@promazo.com`) via `mail.send`. This is a deliberate exception
+5. **Auto-emails** the final summary + appended minutes to his friend
+   (`mail.friend_address()`, `FRIEND_EMAIL` in `.env`) via `mail.send`. This is a deliberate exception
    to the `send_email` say-the-gist-first rule — the stop command is the consent.
 6. **Writes the desktop copy** — `docs.write_doc(f"meeting-{stamp}.md", ...)`,
    rendered by `_render_doc_body` as markdown: `## Topics` / `## Action Items` /
@@ -1617,7 +1672,7 @@ leaves the raw transcript on disk and exits via the loop's `try/finally`.
 
 | Constant (`loop.py`) | Default | Effect |
 |---|---|---|
-| `MEETING_EMAIL_TO` | `william.rice@promazo.com` | Where the summary is sent. |
+| `FRIEND_EMAIL` (`.env`, read by `mail.friend_address()`) | the seeded contact's address | Where the summary is sent. |
 | `MEETING_MINUTE_S` | 60.0 | Minute-summary cadence (NOT a timeout — how often the worker rolls up a segment). |
 | `MEETING_FINAL_SUMMARY_TIMEOUT_S` | 240.0 | Read timeout for the final-summary call. The roll-up concatenates every minute note into one large prompt, so its CPU-only prefill is far slower than a single minute segment — the per-minute call keeps `chat_once_json`'s default 60 s, the final call needs more or it `ReadTimeout`s and falls back to an empty summary. |
 | `MEETING_MAX_S` | 10800 | Safety cap (3 h) that auto-stops a runaway meeting. |
@@ -1869,8 +1924,10 @@ intentionally a separate file.
 - After touching `mailwatch.py`, `mail.py`'s watch helpers, or `next_input`,
   run `_smoke_mailwatch.py` (offline).
 - After touching `schedule.py`, the schedule table in `tasks.py`, the schedule
-  tools, `_due_turn`, or `next_input`, run `_smoke_schedule.py` (offline: fake
-  clock, temp `tasks.DB_PATH`, speech/email/LLM recorded).
+  tools, `_due_turn`, `next_input`, `selfwake.py`, `wake_me` / `tell_friend`, or
+  the quiet session (`_begin_quiet` / `_end_quiet` / `_friend_back`), run
+  `_smoke_schedule.py` (offline: fake clock, temp `tasks.DB_PATH` and
+  `sessions.DB_PATH`, speech/email/LLM recorded).
 - After touching `mail.py` or the email tools, run `_smoke_email.py` — it needs
   a valid `token.json` (run `auth_gmail.py` once first) and hits the real
   mailbox (read-only unless `MILO_SMOKE_SEND=1`).

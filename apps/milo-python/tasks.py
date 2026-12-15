@@ -388,7 +388,8 @@ def add_done_step(task_id: int, text: str, cap: int) -> list[str]:
 # Its own table in the same tasks.db, created on first use, so the tasks table
 # and its bootstrap stay as they are. A row is one entry on Milo's schedule:
 #
-# - ``kind``: ``reminder`` (only said aloud) or ``task`` (worked as a task).
+# - ``kind``: ``reminder`` (only said aloud), ``task`` (worked as a task) or
+#   ``self`` (one of Milo's own timers, #7: a quiet session; see selfwake.py).
 # - ``due``: the next time it fires, **UTC** ISO text with seconds, so text order
 #   is time order. ``schedule.py`` turns it into the local time he speaks.
 # - ``repeat``: ``""`` (once), ``daily``, ``weekdays``, ``weekly:<0-6>`` (Monday
@@ -405,7 +406,7 @@ def add_done_step(task_id: int, text: str, cap: int) -> list[str]:
 _SCHEDULE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS schedule (
     id         INTEGER PRIMARY KEY,
-    kind       TEXT    NOT NULL CHECK (kind IN ('reminder', 'task')),
+    kind       TEXT    NOT NULL CHECK (kind IN ('reminder', 'task', 'self')),
     text       TEXT    NOT NULL,
     due        TEXT    NOT NULL,
     repeat     TEXT    NOT NULL DEFAULT '',
@@ -423,11 +424,26 @@ CREATE INDEX IF NOT EXISTS schedule_by_due ON schedule (status, due);
 _SCHEDULE_READY: set[str] = set()
 
 
+def _allow_self_kind(conn: sqlite3.Connection) -> None:
+    """A schedule table made before #7 only allows 'reminder' and 'task'. SQLite
+    can't change a CHECK in place, so rebuild it once with the same rows."""
+    r = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'schedule'"
+                     ).fetchone()
+    if r is None or "'self'" in r["sql"]:
+        return
+    conn.execute("ALTER TABLE schedule RENAME TO schedule_before_self")
+    conn.execute("DROP INDEX IF EXISTS schedule_by_due")
+    conn.executescript(_SCHEDULE_SCHEMA)
+    conn.execute("INSERT INTO schedule SELECT * FROM schedule_before_self")
+    conn.execute("DROP TABLE schedule_before_self")
+
+
 @contextlib.contextmanager
 def _schedule_db() -> Iterator[sqlite3.Connection]:
     with _get_db() as conn:
         key = str(DB_PATH)
         if key not in _SCHEDULE_READY:
+            _allow_self_kind(conn)
             conn.executescript(_SCHEDULE_SCHEMA)
             cutoff = datetime.fromtimestamp(
                 datetime.now(timezone.utc).timestamp() - KEEP_DONE_DAYS * 86400,
@@ -498,3 +514,20 @@ def schedule_link_task(entry_id: int, task_id: int) -> None:
     """Remember the task a scheduled-task entry made when it last fired."""
     with _schedule_db() as conn:
         conn.execute("UPDATE schedule SET task_id = ? WHERE id = ?", (task_id, entry_id))
+
+
+def schedule_of_kind(kind: str) -> list[dict[str, Any]]:
+    """Every entry of one kind that wasn't cancelled (pending or fired), by due time."""
+    with _schedule_db() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM schedule WHERE kind = ? AND status <> 'cancelled' ORDER BY due, id",
+            (kind,))]
+
+
+def wait_on_friend(task_id: int, question: str) -> None:
+    """Block a task until his friend answers `question` (#7). Unblocking it, by an
+    answer or by unblock_task, works as for any blocked task."""
+    with _get_db() as conn:
+        conn.execute("UPDATE tasks SET status = 'blocked', blocked_reason = ? "
+                     "WHERE id = ? AND status <> 'done'",
+                     (f"waiting on my friend: {question}"[:300], task_id))

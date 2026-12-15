@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import io
 import mimetypes
+import os
 import re
 from email.message import EmailMessage
 from email.utils import parseaddr
@@ -36,6 +37,16 @@ TOKEN_PATH = REPO_ROOT / "token.json"
 SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
 
 _MAX_RESULTS = 20
+
+# His friend's address: where meeting summaries, held reminders and his "needs
+# you" emails go. One setting, FRIEND_EMAIL in .env, read at call time (llm
+# loads .env after this module may be imported). The default is the address
+# meeting mode always used, which is also the seeded contact.
+_FRIEND_EMAIL_DEFAULT = "william.rice@promazo.com"
+
+
+def friend_address() -> str:
+    return (os.environ.get("FRIEND_EMAIL") or _FRIEND_EMAIL_DEFAULT).strip()
 
 
 class MailConfigError(RuntimeError):
