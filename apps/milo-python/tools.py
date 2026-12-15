@@ -1018,11 +1018,16 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         {"name": _s("The skill's name.")}, ["name"]),
     _fn("run_script",
         "Run a script inside one of your skills and get what it printed. Your friend "
-        "is asked to okay it first; just call it, don't ask yourself.",
+        "is asked to okay it first; just call it, don't ask yourself. A long run "
+        "comes back as a job id and keeps going; you're told when it ends.",
         {"skill": _s("The skill's name."),
          "script": _s("Script file name, e.g. \"count.py\"."),
          "args": _a("Command-line arguments, if the skill says to pass any.")},
         ["skill", "script"]),
+    _fn("check_script", "See how a script job is doing and what it printed since.",
+        {"job": _s("The job id run_script gave, e.g. \"j3\".")}, ["job"]),
+    _fn("stop_script", "Stop a script job and anything it started.",
+        {"job": _s("The job id, e.g. \"j3\".")}, ["job"]),
     # One tool fronting the server's eleven: their full schemas are ~6k tokens,
     # which on every request would eat most of Groq's 8k tokens/minute.
     _fn("pbi_mcp",
@@ -2403,6 +2408,14 @@ def _tool_run_script(args: dict[str, Any]) -> str:
     return skills.run_script(args.get("skill"), args.get("script"), args.get("args"))
 
 
+def _tool_check_script(args: dict[str, Any]) -> str:
+    return skills.check_script(args.get("job"))
+
+
+def _tool_stop_script(args: dict[str, Any]) -> str:
+    return skills.stop_script(args.get("job"))
+
+
 def _pbi_rpc(url: str, name: str, call_args: dict[str, Any]) -> dict[str, Any]:
     """One stateless MCP tools/call. The server answers plain JSON, but the
     spec lets it pick SSE, so take the first data: line if it does."""
@@ -2509,6 +2522,8 @@ _HANDLERS = {
     "write_skill": _skills_safe(_tool_write_skill),
     "undo_skill": _skills_safe(_tool_undo_skill),
     "run_script": _skills_safe(_tool_run_script),
+    "check_script": _skills_safe(_tool_check_script),
+    "stop_script": _skills_safe(_tool_stop_script),
     "pbi_mcp": _tool_pbi_mcp,
 }
 

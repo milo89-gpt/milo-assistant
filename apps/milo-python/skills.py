@@ -11,13 +11,38 @@ with no reload step.
 ``write`` is ungated and keeps one ``.prev`` copy of whatever it replaces, so
 ``undo`` can put it back. Scripts can be Python, Bash, or Node
 (``INTERPRETERS``), run with no shell, a fresh environment that holds no API
-keys, and a timeout. **Running one needs his friend's okay**: ``run_script``
-refuses unless the script is on the persisted allowlist
-(``data/script_allowlist.json``) or was approved once via ``approve``. The
-asking itself happens in ``loop._confirm_script``, which owns the mic and the
-keyboard; the refusal lives here, so no caller can skip it. Rewriting or
+keys, and a hard ceiling (``SCRIPT_MAX_S``). **Running one needs his friend's
+okay**: ``run_script`` refuses unless the script's current bytes match the
+sha256 on the persisted allowlist (``data/script_allowlist.json``) or the one
+okayed once via ``approve``, so an edit (Notepad included) needs a new okay.
+The asking itself happens in ``loop._confirm_script``, which owns the mic and
+the keyboard; the refusal lives here, so no caller can skip it. Rewriting or
 undoing a script drops its allowlist entry. Every script written and every run
 (or refusal) is appended to ``data/script_audit.log``.
+
+**Jobs.** Every run is a job, reusable by anything that runs a script (the
+skill builder's test-before-save, scheduled work). The approval gate is not
+in the runner: callers do their own.
+
+* ``job = start_job(argv, cwd=..., skill=..., script=..., env=None,
+  max_s=None, notify=True)`` starts ``argv`` with no shell. ``env`` defaults to
+  ``_script_env()``, ``max_s`` to ``SCRIPT_MAX_S`` (then the job and its
+  children are killed). Its id is ``j1``, ``j2``, ... (never the pid), and its
+  full output goes to ``RUNS_DIR/<id>.log``.
+* ``job_report(job, wait_s=None)`` waits up to ``wait_s`` (default
+  ``SCRIPT_WAIT_S``) and returns the result as a sentence: the bare output for
+  a clean exit 0, otherwise how it ended plus output, or "still running as job
+  jN" plus output so far. Output is cut head + tail to ``MAX_SCRIPT_OUTPUT``;
+  each call hands back only what wasn't handed back before.
+* ``job.done`` (Event), ``job.status`` ("running", "done", "stopped",
+  "timed out"), ``job.exit_code``, ``job.log``; ``job.stop()`` kills the tree
+  (``taskkill /T /F`` on Windows, the process group elsewhere).
+* ``check_script(id)`` / ``stop_script(id)`` are the tools; ``get_job(id)``
+  finds one.
+* With ``notify``, a job that job_report sent to the background is put on
+  ``finished`` when it ends and ``job_done`` is set (mailwatch's queue + event). ``take_finished()`` returns a note for each one
+  that went to the background and hasn't been told yet, once; loop delivers
+  them as the next turn's message, never in the system prompt.
 
 An approved script is still his code running as the Windows user: it can read,
 write, or delete anything that user can, and reach the network. ``.prev``
@@ -28,16 +53,19 @@ Imports only ``docs``, ``ui`` and ``counters`` -- every path goes through
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from queue import Empty, Queue
 from typing import Any, NamedTuple
 
 import counters
@@ -56,14 +84,18 @@ MAX_READ_CHARS = 8000          # a body handed to the model (it stays in the tra
 MAX_BODY_CHARS = 12000
 MAX_SCRIPT_CHARS = 12000
 MAX_SCRIPTS_PER_WRITE = 5
-SCRIPT_TIMEOUT_S = 30
-MAX_SCRIPT_OUTPUT = 4000
+SCRIPT_WAIT_S = 20.0           # run_script waits this long; past it the run is a job
+SCRIPT_MAX_S = 600.0           # hard ceiling: every script is killed at this age
+MAX_SCRIPT_OUTPUT = 4000       # one tool result's share of a run's output (head + tail)
+SCRIPT_HEAD_CHARS = 1500       # of which the start; the rest is the end
+MAX_KEPT_JOBS = 20             # ended jobs remembered for check_script
 MAX_SCRIPT_ARGS = 10
 MAX_ARG_CHARS = 200
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
-ALLOWLIST_FILE = DATA_DIR / "script_allowlist.json"   # {"Skills/x/scripts/y.py": true}
+ALLOWLIST_FILE = DATA_DIR / "script_allowlist.json"   # {"Skills/x/scripts/y.py": "<sha256>"}
 AUDIT_LOG = DATA_DIR / "script_audit.log"             # append-only, tab-separated
+RUNS_DIR = DATA_DIR / "script_runs"                   # <job>.log: each run's full output
 
 # Script suffix -> (name for messages, candidate command prefixes; the first one
 # found on PATH wins). A new runtime is one line here. The script path and its
@@ -452,7 +484,7 @@ def _script_env() -> dict[str, str]:
 # --- approval: the allowlist, one-shot approvals, and the audit log ---------
 
 _approval_lock = threading.Lock()
-_approved_once: set[str] = set()   # consumed by the next run of that script
+_approved_once: dict[str, str] = {}   # key -> sha256 okayed; consumed by the next run
 
 
 class Pending(NamedTuple):
@@ -466,7 +498,27 @@ def _script_key(skill_name: str, fname: str) -> str:
     return f"{SKILLS_REL}/{skill_name}/{SCRIPTS_DIR}/{fname}"
 
 
-def _load_allowlist() -> dict[str, bool]:
+_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _digest(path: Path) -> str:
+    """sha256 of the script's bytes, or "" if it can't be read."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _key_digest(key: str) -> str:
+    try:
+        return _digest(docs.resolve_in_dir(key))
+    except docs.DocsError:
+        return ""
+
+
+def _load_allowlist() -> dict[str, str]:
+    """key -> sha256 of the bytes that were okayed. An entry from before the
+    hashes (a bare ``true``) okayed no particular code, so it counts as no okay."""
     try:
         data = json.loads(ALLOWLIST_FILE.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -475,10 +527,16 @@ def _load_allowlist() -> dict[str, bool]:
         # Unreadable means nothing is pre-approved: fail closed, ask every time.
         ui.warn_once("script-allowlist", f"script allowlist unreadable, asking every time: {e}")
         return {}
-    return {k: True for k, v in data.items() if v is True} if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    if any(v is True for v in data.values()):
+        ui.warn_once("script-allowlist-hash",
+                     "script okays now cover the exact code okayed, so scripts okayed "
+                     "before that need one new okay")
+    return {k: v for k, v in data.items() if isinstance(v, str) and _HASH_RE.match(v)}
 
 
-def _save_allowlist(entries: dict[str, bool]) -> None:
+def _save_allowlist(entries: dict[str, str]) -> None:
     """Raises OSError: a failed forget() has to stop the write that needed it."""
     ALLOWLIST_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = ALLOWLIST_FILE.with_name(ALLOWLIST_FILE.name + ".tmp")
@@ -487,37 +545,45 @@ def _save_allowlist(entries: dict[str, bool]) -> None:
 
 
 def is_allowed(key: str) -> bool:
-    return _load_allowlist().get(key) is True
+    """Okayed for always, and the file still holds the bytes that were okayed."""
+    digest = _key_digest(key)
+    return bool(digest) and _load_allowlist().get(key) == digest
 
 
 def approve(key: str, *, always: bool = False) -> None:
-    """His friend said yes. ``always`` persists it; otherwise it covers one run."""
+    """His friend said yes to the script as it is now. ``always`` persists it;
+    otherwise it covers one run. Either way an edit afterwards needs a new okay."""
+    digest = _key_digest(key)
+    if not digest:
+        return   # nothing there to okay; run_script reports the real problem
     with _approval_lock:
         if always:
             entries = _load_allowlist()
-            entries[key] = True
+            entries[key] = digest
             try:
                 _save_allowlist(entries)
             except OSError as e:
                 ui.warn(f"couldn't save the script allowlist, so it's a one-time yes: {e}")
-        _approved_once.add(key)
+        _approved_once[key] = digest
 
 
 def forget(key: str) -> None:
     """Drop a script's approvals, standing and one-shot. Raises OSError if the
     allowlist can't be rewritten."""
     with _approval_lock:
-        _approved_once.discard(key)
+        _approved_once.pop(key, None)
         entries = _load_allowlist()
         if entries.pop(key, None) is not None:
             _save_allowlist(entries)
 
 
 def audit(action: str, skill_name: str, script: str, result: str,
-          exit_code: int | None = None, pid: int | None = None) -> None:
+          exit_code: int | None = None, pid: int | None = None,
+          job_id: str | None = None) -> None:
     """One tab-separated line in data/script_audit.log. Never raises."""
     fields = (time.strftime("%Y-%m-%dT%H:%M:%S"), action, skill_name, script, result,
-              "-" if exit_code is None else str(exit_code), "-" if pid is None else str(pid))
+              "-" if exit_code is None else str(exit_code), "-" if pid is None else str(pid),
+              job_id or "-")
     try:
         AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
         with AUDIT_LOG.open("a", encoding="utf-8") as f:
@@ -555,8 +621,9 @@ def pending_approval(skill: Any, script: Any) -> Pending | None:
     except (SkillsError, docs.DocsError):
         return None
     key = _script_key(s.name, fname)
+    digest = _key_digest(key)
     with _approval_lock:
-        if key in _approved_once:
+        if digest and _approved_once.get(key) == digest:
             return None
     return None if is_allowed(key) else Pending(key, s.name, fname)
 
@@ -574,16 +641,273 @@ def _interpreter(fname: str, env: dict[str, str]) -> list[str]:
     raise SkillsError(f"{label} not found - cannot run {fname}")
 
 
-# --- running ----------------------------------------------------------------
+# --- running: jobs ---------------------------------------------------------
+#
+# Every run is a Job with its own id (j1, j2, ...; never the pid, which Windows
+# reuses), its full output in RUNS_DIR/<id>.log, and a hard ceiling. The API is
+# in the module docstring; run_script below is the approval gate around it.
 
-_active_scripts: dict[int, dict[str, Any]] = {}
-_scripts_lock = threading.Lock()
+_jobs: dict[str, "Job"] = {}
+_jobs_lock = threading.Lock()
+_next_job = 0
+finished: Queue["Job"] = Queue()      # background jobs that ended, for loop.next_input
+job_done = threading.Event()          # set after every put; loop points it at mailwatch.arrived
+
+
+def _new_job_id() -> str:
+    """j<n>, counting on from the highest log already in RUNS_DIR, so a restart
+    never overwrites an earlier run's log. Call with _jobs_lock held."""
+    global _next_job
+    if not _next_job:
+        try:
+            seen = [int(m.group(1)) for p in RUNS_DIR.glob("j*.log")
+                    if (m := re.fullmatch(r"j(\d+)\.log", p.name))]
+        except OSError:
+            seen = []
+        _next_job = max(seen, default=0)
+    _next_job += 1
+    return f"j{_next_job}"
+
+
+def _cut(text: str, job_id: str) -> str:
+    """Head and tail of ``text`` in MAX_SCRIPT_OUTPUT characters, marker
+    included: the start-up error and the final answer both survive."""
+    text = text.replace("\r\n", "\n").strip()
+    if len(text) <= MAX_SCRIPT_OUTPUT:
+        return text
+    marker = f"\n[... {len(text):,} characters in all, the middle cut; full log {job_id}.log ...]\n"
+    head = min(SCRIPT_HEAD_CHARS, MAX_SCRIPT_OUTPUT // 2)
+    tail = max(MAX_SCRIPT_OUTPUT - head - len(marker), 0)
+    return text[:head] + marker + (text[-tail:] if tail else "")
+
+
+class Job:
+    """One script run. Status is "running", "done", "stopped" (stop_script) or
+    "timed out" (SCRIPT_MAX_S). Output goes to ``log`` as it arrives."""
+
+    def __init__(self, job_id: str, proc: subprocess.Popen, skill: str, script: str,
+                 log: Path, max_s: float, notify: bool) -> None:
+        self.id, self.proc, self.skill, self.script = job_id, proc, skill, script
+        self.log, self.max_s, self.notify = log, max_s, notify
+        self.started = time.monotonic()
+        self.ended: float | None = None
+        self.status = "running"
+        self.exit_code: int | None = None
+        self.done = threading.Event()
+        self.backgrounded = False     # its first result said "still running"
+        self.reported = False         # its end has been told to the model
+        self._seen = 0                # log bytes already handed back
+        self._lock = threading.Lock()
+        self._reader = threading.Thread(target=self._read, name=f"job-{job_id}-out", daemon=True)
+        self._reader.start()
+        threading.Thread(target=self._watch, name=f"job-{job_id}", daemon=True).start()
+
+    @property
+    def elapsed(self) -> float:
+        return (self.ended or time.monotonic()) - self.started
+
+    def _read(self) -> None:
+        try:
+            with self.log.open("ab") as f:
+                while chunk := self.proc.stdout.read1(65536):
+                    f.write(chunk)
+                    f.flush()
+        except (OSError, ValueError) as e:
+            ui.warn_once(f"job-log-{self.id}", f"script log {self.id}: {e}")
+
+    def _watch(self) -> None:
+        try:
+            self.proc.wait(timeout=max(self.max_s, 0.0))
+        except subprocess.TimeoutExpired:
+            with self._lock:
+                if self.status == "running":
+                    self.status = "timed out"
+            _kill_tree(self.proc)
+            self.proc.wait()
+        self._reader.join(timeout=2.0)  # a grandchild holding the pipe can't hold us up
+        with self._lock:
+            self.exit_code = self.proc.returncode
+            if self.status == "running":
+                self.status = "done"
+            self.ended = time.monotonic()
+        result = {"done": "success" if self.exit_code == 0 else "failure",
+                  "timed out": "timeout"}.get(self.status, self.status)
+        if result in ("failure", "timeout"):
+            counters.bump(counters.SKILL_RUN_FAIL)
+        audit("EXEC", self.skill, self.script, result, self.exit_code, self.proc.pid, self.id)
+        with self._lock:   # against job_report deciding it went to the background
+            self.done.set()
+            tell = self.notify and self.backgrounded
+        if tell:
+            finished.put(self)
+            job_done.set()     # after the put, so a clear-then-get can't miss it
+
+    def take_output(self) -> str:
+        """Output not handed back yet, cut to MAX_SCRIPT_OUTPUT."""
+        with self._lock:
+            try:
+                with self.log.open("rb") as f:
+                    f.seek(self._seen)
+                    data = f.read()
+            except OSError:
+                data = b""
+            self._seen += len(data)
+        return _cut(data.decode("utf-8", errors="replace"), self.id)
+
+    def stop(self) -> bool:
+        """End it and its child processes. False if it had already ended."""
+        with self._lock:
+            if self.status != "running":
+                return False
+            self.status = "stopped"
+        _kill_tree(self.proc)
+        self.done.wait(timeout=10.0)
+        return True
+
+    def summary(self) -> str:
+        """How it ended (or that it hasn't), in words. Marks the end as told."""
+        took = f"{self.elapsed:.0f}s"
+        if self.status == "running":
+            return f"Job {self.id} ({self.script}) is still running ({took} so far)."
+        self.reported = True
+        if self.status == "timed out":
+            return (f"{self.script} ran past the {self.max_s:g}-second limit, so I stopped it "
+                    f"(job {self.id}).")
+        if self.status == "stopped":
+            return f"Stopped job {self.id} ({self.script}) after {took}."
+        if self.exit_code == 0:
+            return f"Job {self.id} ({self.script}) finished after {took}."
+        return f"Job {self.id} ({self.script}) failed with exit code {self.exit_code} after {took}."
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Stop a script and everything it started. proc.kill() alone would leave
+    its children. Never raises."""
+    if proc.poll() is not None and os.name == "nt":
+        return  # taskkill /T needs the parent alive to find the children
+    try:
+        if os.name == "nt":
+            r = subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW, timeout=15)
+            if r.returncode == 0:
+                return
+        else:
+            # POSIX: the job leads its own process group (start_new_session).
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def start_job(argv: list[str], *, cwd: Path, skill: str, script: str,
+              env: dict[str, str] | None = None, max_s: float | None = None,
+              notify: bool = True) -> Job:
+    """Start ``argv`` as a job. No approval check: callers gate it. ``env``
+    defaults to _script_env(), ``max_s`` to SCRIPT_MAX_S. ``notify`` queues the
+    job on ``finished`` when it ends, if job_report sent it to the background.
+    Raises SkillsError if it can't start."""
+    env = _script_env() if env is None else env
+    max_s = SCRIPT_MAX_S if max_s is None else max_s
+    with _jobs_lock:
+        job_id = _new_job_id()
+        try:
+            RUNS_DIR.mkdir(parents=True, exist_ok=True)
+            log = RUNS_DIR / f"{job_id}.log"
+            log.write_bytes(b"")
+        except OSError as e:
+            raise SkillsError(f"I couldn't open a log for {script}: {e.strerror or e}") from None
+        counters.bump(counters.SKILL_RUNS)
+        try:
+            proc = subprocess.Popen(
+                argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                creationflags=_NO_WINDOW, start_new_session=os.name != "nt")
+        except OSError as e:
+            counters.bump(counters.SKILL_RUN_FAIL)
+            audit("EXEC", skill, script, "failure", job_id=job_id)
+            raise SkillsError(f"I couldn't start {script}: {e.strerror or e}") from None
+        job = Job(job_id, proc, skill, script, log, max_s, notify)
+        _jobs[job_id] = job
+        old = [j for j in _jobs.values() if j.done.is_set()][:-MAX_KEPT_JOBS]
+        for j in old:
+            del _jobs[j.id]
+    return job
+
+
+def get_job(raw: Any) -> Job:
+    """A job by id: "j3", "J3", "3" and "job 3" all work."""
+    m = re.search(r"\d+", str(raw or ""))
+    key = f"j{int(m.group())}" if m else ""
+    with _jobs_lock:
+        job = _jobs.get(key)
+        have = ", ".join(_jobs) or "none"
+    if job is None:
+        raise SkillsError(f"I don't have a script job called {raw!r} (I have: {have})")
+    return job
+
+
+def job_report(job: Job, wait_s: float | None = None) -> str:
+    """Wait up to ``wait_s`` (SCRIPT_WAIT_S by default) for the job, then say
+    how it stands with the output not handed back yet."""
+    job.done.wait(SCRIPT_WAIT_S if wait_s is None else max(wait_s, 0.0))
+    with job._lock:
+        if not job.done.is_set():
+            job.backgrounded = True
+    if job.backgrounded and not job.done.is_set():
+        out = job.take_output()
+        return (f"{job.script} is still running after {job.elapsed:.0f}s, as job {job.id}. "
+                f"I'll be told when it ends; check_script or stop_script take the job id. "
+                f"Output so far:\n{out or '(none yet)'}")
+    out = job.take_output()
+    if job.status == "done" and job.exit_code == 0 and not job.backgrounded:
+        job.reported = True
+        return out or f"{job.script} finished with no output."
+    return job.summary() + (f" Output:\n{out}" if out else " No output.")
+
+
+def check_script(job: Any) -> str:
+    """How a job stands, plus anything it printed since the last look."""
+    j = get_job(job)
+    if not j.done.is_set():
+        out = j.take_output()
+        return j.summary() + (f" New output:\n{out}" if out else " No new output.")
+    return job_report(j, 0)
+
+
+def stop_script(job: Any) -> str:
+    """End a job and its child processes."""
+    j = get_job(job)
+    if not j.stop():
+        return "It had already ended. " + job_report(j, 0)
+    out = j.take_output()
+    return j.summary() + (f" Its last output:\n{out}" if out else "")
+
+
+def take_finished() -> list[str]:
+    """Notes for background jobs that ended and haven't been told yet. Each is
+    handed out once; jobs whose result came straight back are dropped."""
+    notes = []
+    while True:
+        try:
+            j = finished.get_nowait()
+        except Empty:
+            return notes
+        if j.backgrounded and not j.reported:
+            out = j.take_output()
+            notes.append(j.summary() + (f" Output:\n{out}" if out else " No output."))
+
 
 def run_script(skill: Any, script: Any, args: Any = None) -> str:
-    """Run ``Skills/<skill>/scripts/<script>`` in the background.
-    
-    Returns a message that the script has started. Output is captured in the 
-    background and appended to the system prompt.
+    """Run ``Skills/<skill>/scripts/<script>`` and return what it printed.
+
+    Waits up to SCRIPT_WAIT_S: a script done by then returns its output (and
+    its exit code, if not 0); one still running returns a job id and its output
+    so far, and goes on in the background until SCRIPT_MAX_S.
     """
     s, fname, path = _resolve_script(skill, script)
 
@@ -599,11 +923,13 @@ def run_script(skill: Any, script: Any, args: Any = None) -> str:
         raise SkillsError(f"each argument has to be under {MAX_ARG_CHARS} characters")
 
     key = _script_key(s.name, fname)
+    digest = _digest(path)
     with _approval_lock:
-        once = key in _approved_once
-        _approved_once.discard(key)
-    if not (once or is_allowed(key)):
+        once = _approved_once.pop(key, None)
+    if not digest or not (once == digest or _load_allowlist().get(key) == digest):
         audit("EXEC", s.name, fname, "denied")
+        if once or _load_allowlist().get(key):
+            raise SkillsError(f"{fname} has changed since my friend okayed it, so I need a new okay")
         raise SkillsError(f"I need my friend's okay before running {fname}, and I don't have it")
 
     env = _script_env()
@@ -612,71 +938,8 @@ def run_script(skill: Any, script: Any, args: Any = None) -> str:
     except SkillsError:
         audit("EXEC", s.name, fname, "failure")
         raise
-    counters.bump(counters.SKILL_RUNS)
-    try:
-        proc = subprocess.Popen(
-            [*cmd, str(path), *argv],
-            cwd=str(s.dir), env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace", creationflags=_NO_WINDOW)
-    except OSError as e:
-        counters.bump(counters.SKILL_RUN_FAIL)
-        audit("EXEC", s.name, fname, "failure")
-        raise SkillsError(f"I couldn't start {fname}: {e.strerror or e}") from None
-    
-    with _scripts_lock:
-        _active_scripts[proc.pid] = {
-            "proc": proc,
-            "name": fname,
-            "skill": s.name,
-            "output": [],
-            "finished": False,
-            "exit_code": None
-        }
-
-    def monitor():
-        try:
-            while True:
-                line = proc.stdout.readline()
-                if not line:
-                    break
-                with _scripts_lock:
-                    _active_scripts[proc.pid]["output"].append(line)
-                    if len(_active_scripts[proc.pid]["output"]) > 50:
-                        _active_scripts[proc.pid]["output"].pop(0)
-        except Exception:
-            pass
-        finally:
-            proc.wait()  # stdout EOF can land before the process has exited
-            with _scripts_lock:
-                _active_scripts[proc.pid]["finished"] = True
-                _active_scripts[proc.pid]["exit_code"] = proc.returncode
-                audit("EXEC", s.name, fname, "success" if proc.returncode == 0 else "failure",
-                      proc.returncode, proc.pid)
-
-    threading.Thread(target=monitor, daemon=True).start()
-    return f"Started {fname} in the background."
-
-def get_active_scripts_status() -> str:
-    """Returns a summary of running scripts and their tail output."""
-    with _scripts_lock:
-        if not _active_scripts:
-            return ""
-        
-        lines = ["Background Scripts:"]
-        finished_pids = []
-        for pid, info in _active_scripts.items():
-            status = "Done" if info["finished"] else "Running"
-            exit_info = f" (exit {info['exit_code']})" if info["finished"] else ""
-            tail = "".join(info["output"][-10:]) # Last 10 lines
-            lines.append(f"- {info['skill']}/{info['name']}: {status}{exit_info}\n  Output: {tail.strip() or '(no output)'}")
-            if info["finished"]:
-                finished_pids.append(pid)
-        
-        for pid in finished_pids:
-            del _active_scripts[pid]
-            
-        return "\n".join(lines)
+    job = start_job([*cmd, str(path), *argv], cwd=s.dir, skill=s.name, script=fname, env=env)
+    return job_report(job)
 
 
 if __name__ == "__main__":

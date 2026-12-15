@@ -6,10 +6,13 @@ but no network, no LLM, no audio.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -134,6 +137,14 @@ def test_write_undo() -> None:
         check("undo with no .prev refuses", True)
 
 
+def test_result_comes_back() -> None:
+    print("== run_script returns the result ==")
+    skills.write("echo", "prints a word", "steps", {"greet": "print('hello')"})
+    skills.approve("Skills/echo/scripts/greet.py")
+    out = skills.run_script("echo", "greet")
+    check("run_script result contains the script's stdout", "hello" in out, out)
+
+
 def test_approval() -> None:
     print("== approval + audit ==")
     skills.write("gate", "gate probe", "steps", {"hi": "print('hi')"})
@@ -152,7 +163,9 @@ def test_approval() -> None:
     check("one-time yes is used up", skills.pending_approval("gate", "hi") is not None)
 
     skills.approve(key, always=True)
-    check("always persisted", json.loads(skills.ALLOWLIST_FILE.read_text())[key] is True)
+    digest = hashlib.sha256((docs.DOCS_DIR / key).read_bytes()).hexdigest()
+    check("always persisted as the script's hash",
+          json.loads(skills.ALLOWLIST_FILE.read_text())[key] == digest)
     skills.run_script("gate", "hi")
     check("always keeps working", skills.run_script("gate", "hi") == "hi")
 
@@ -168,11 +181,40 @@ def test_approval() -> None:
     skills.ALLOWLIST_FILE.unlink()
 
     lines = [ln.split("\t") for ln in skills.AUDIT_LOG.read_text(encoding="utf-8").splitlines()]
-    check("audit lines have 7 fields", lines and all(len(f) == 7 for f in lines), lines[:2])
+    check("audit lines have 8 fields (job id last)", lines and all(len(f) == 8 for f in lines), lines[:2])
     check("CREATE logged", any(f[1:5] == ["CREATE", "gate", "hi.py", "success"] for f in lines))
     check("denied EXEC logged", any(f[1] == "EXEC" and f[4] == "denied" for f in lines))
     ok = [f for f in lines if f[1] == "EXEC" and f[4] == "success"]
     check("success EXEC has exit code and pid", ok and ok[0][5] == "0" and ok[0][6].isdigit(), ok[:1])
+    check("success EXEC has the job id", re.fullmatch(r"j\d+", ok[0][7]), ok[:1])
+    check("CREATE has no job id", all(f[7] == "-" for f in lines if f[1] == "CREATE"))
+
+
+def test_hash_approval() -> None:
+    print("== approval follows the code ==")
+    skills.write("edit", "edit probe", "steps", {"e": "print('v1')"})
+    key = "Skills/edit/scripts/e.py"
+    f = docs.DOCS_DIR / key
+    skills.approve(key, always=True)
+    check("approved script is allowed", skills.is_allowed(key))
+    f.write_bytes(b"print('edited by hand')\n")      # Notepad, not write_skill
+    check("editing an approved script's bytes makes is_allowed false", not skills.is_allowed(key))
+    check("hand edit asks again", skills.pending_approval("edit", "e") is not None)
+    skills.approve(key)
+    f.write_bytes(b"print('edited after the yes')\n")
+    try:
+        skills.run_script("edit", "e")
+        check("edit between yes and run refuses", False)
+    except skills.SkillsError as e:
+        check("edit between yes and run refuses", "changed" in str(e), str(e))
+    skills.ALLOWLIST_FILE.write_text(json.dumps({key: True}), encoding="utf-8")
+    check("old bare-true entry counts as unapproved", not skills.is_allowed(key)
+          and skills.pending_approval("edit", "e") is not None)
+    skills.approve(key, always=True)
+    check("re-okayed entry is a hash", json.loads(skills.ALLOWLIST_FILE.read_text())[key]
+          == hashlib.sha256(f.read_bytes()).hexdigest())
+    check("re-okayed runs", skills.run_script("edit", "e") == "edited after the yes")
+    skills.ALLOWLIST_FILE.unlink()
 
 
 def test_interpreters() -> None:
@@ -255,18 +297,120 @@ def test_run_script() -> None:
     out = skills.run_script("probe", "boom.py")
     check("nonzero exit reported", "exit code 1" in out and "bad thing" in out, out)
     check("output capped", len(skills.run_script("probe", "loud")) < skills.MAX_SCRIPT_OUTPUT + 40)
-    old = skills.SCRIPT_TIMEOUT_S
-    skills.SCRIPT_TIMEOUT_S = 2
+    out = skills.run_script("probe", "loud")
+    jid = re.search(r"full log (j\d+)\.log", out)
+    check("cut result names the full log", jid, out[1400:1700])
+    log = skills.RUNS_DIR / f"{jid.group(1)}.log"
+    check("full output on disk", log.read_text(encoding="utf-8").count("x") == 10000)
+    check("head and tail both kept", out.startswith("x" * 100) and out.endswith("x" * 100))
+    old = skills.SCRIPT_MAX_S
+    skills.SCRIPT_MAX_S = 2
     try:
         out = skills.run_script("probe", "slow")
     finally:
-        skills.SCRIPT_TIMEOUT_S = old
+        skills.SCRIPT_MAX_S = old
     check("timeout stops it", "stopped it" in out, out)
+    check("a script past SCRIPT_MAX_S is killed and the result says so", "limit" in out, out)
     try:
         skills.run_script("probe", "missing")
         check("missing script refuses", False)
     except skills.SkillsError as e:
         check("missing script lists what it has", "env.py" in str(e), str(e))
+
+
+def _job_id(out: str) -> str:
+    m = re.search(r"as job (j\d+)", out)
+    check("long run returns a job id", m, out)
+    return m.group(1)
+
+
+def test_jobs() -> None:
+    print("== jobs ==")
+    child = ("import pathlib, time\np = pathlib.Path('beat')\n"
+             "while True:\n    p.write_text(str(time.time()))\n    time.sleep(0.05)\n")
+    skills.write("jobs", "job probe", "steps", {
+        "tree.py": "import subprocess, sys, time\n"
+                   f"subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+                   "print('started', flush=True)\ntime.sleep(60)\n",
+        "late.py": "import time\nprint('early', flush=True)\ntime.sleep(1.5)\nprint('late')\n",
+        "slow.py": "import time\ntime.sleep(60)\n",
+    })
+    for n in ("tree", "late", "slow"):
+        skills.approve(f"Skills/jobs/scripts/{n}.py", always=True)
+    beat = docs.DOCS_DIR / "Skills/jobs/beat"
+    old = skills.SCRIPT_WAIT_S, skills.SCRIPT_MAX_S
+    skills.SCRIPT_WAIT_S = 1.0
+    try:
+        skills._next_job = 0
+        (skills.RUNS_DIR / "j41.log").write_text("from an earlier run", encoding="utf-8")
+        out = skills.run_script("jobs", "tree")
+        jid = _job_id(out)
+        check("ids go on from the logs on disk", jid == "j42", jid)
+        check("output so far comes back", "started" in out, out)
+        check("check_script shows it running", "still running" in skills.check_script(jid))
+        check("job ids take a bare number", "still running" in skills.check_script(jid[1:]))
+        for _ in range(40):
+            if beat.exists():
+                break
+            time.sleep(0.05)
+        check("its child is running", beat.exists())
+        out = skills.stop_script(jid)
+        check("stop_script ends it", out.startswith(f"Stopped job {jid}"), out)
+        time.sleep(0.3)
+        t1 = beat.read_text()
+        time.sleep(0.5)
+        check("stop_script ends its child processes too", beat.read_text() == t1)
+        check("check_script after stop", "Stopped" in skills.check_script(jid))
+        check("a second stop says it had ended", "already ended" in skills.stop_script(jid))
+        check("a stopped job isn't told twice", skills.take_finished() == [])
+
+        skills.SCRIPT_WAIT_S = 0.3
+        jid = _job_id(skills.run_script("jobs", "late"))
+        check("job finishes", skills.get_job(jid).done.wait(10))
+        check("finished job raises the flag", skills.job_done.wait(2))
+        notes = skills.take_finished()
+        check("finished job delivered as one note", len(notes) == 1 and jid in notes[0], notes)
+        check("note carries only the new output", "late" in notes[0] and "early" not in notes[0], notes)
+        check("delivered once", skills.take_finished() == [])
+        out = skills.check_script(jid)
+        check("check_script after delivery has nothing new",
+              "finished" in out and out.endswith("No output."), out)
+
+        jid = _job_id(skills.run_script("jobs", "late"))
+        skills.get_job(jid).done.wait(10)
+        check("the wake is mailwatch's event", skills.job_done is loop.mailwatch.arrived
+              and skills.job_done.is_set())
+        real_capture = loop.capture_and_transcribe
+        loop.capture_and_transcribe = lambda **kw: "hello"
+        try:
+            kind, notes, _ = loop.next_input(take_mail=True)
+            check("next_input hands a finished job over as a turn", kind == "job" and jid in notes,
+                  (kind, notes))
+            check("not in the system prompt", jid not in loop._system_message())
+            check("then the friend again", loop.next_input(take_mail=True) == ("voice", "hello", False))
+        finally:
+            loop.capture_and_transcribe = real_capture
+
+        skills.SCRIPT_MAX_S = 1.0
+        skills.job_done.clear()
+        jid = _job_id(skills.run_script("jobs", "slow"))
+        skills.get_job(jid).done.wait(10)
+        notes = skills.take_finished()
+        check("past SCRIPT_MAX_S in the background: killed and told",
+              len(notes) == 1 and "limit" in notes[0], notes)
+        check("quick runs never queue a note", skills.run_script("probe", "env").startswith("clean")
+              and skills.take_finished() == [])
+        try:
+            skills.check_script("j999")
+            check("unknown job refuses", False)
+        except skills.SkillsError as e:
+            check("unknown job lists the ones I have", jid in str(e), str(e))
+    finally:
+        skills.SCRIPT_WAIT_S, skills.SCRIPT_MAX_S = old
+    lines = [ln.split("\t") for ln in skills.AUDIT_LOG.read_text(encoding="utf-8").splitlines()]
+    results = {f[7]: f[4] for f in lines if f[1] == "EXEC" and f[7] != "-"}
+    check("audit: stopped and timeout logged by job", "stopped" in results.values()
+          and results.get(jid) == "timeout", results)
 
 
 def test_tools_and_budget() -> None:
@@ -280,6 +424,12 @@ def test_tools_and_budget() -> None:
     skills.approve("Skills/hello/scripts/hi.py", always=True)
     check("run_script via dispatch", tools.dispatch("run_script", {"skill": "hello", "script": "hi.py"}) == "hi")
     check("errors become a sentence", tools.dispatch("read_skill", {"name": "zzz"}).startswith("I couldn't do that"))
+    check("check_script via dispatch is a sentence",
+          tools.dispatch("check_script", {"job": "j999"}).startswith("I couldn't do that"))
+    check("stop_script via dispatch is a sentence",
+          tools.dispatch("stop_script", {"job": "nope"}).startswith("I couldn't do that"))
+    check("script status stays out of the system prompt",
+          "still running" not in loop._system_message() and "Background" not in loop._system_message())
     check("read_skill-only is free", not loop._spends_budget(["read_skill"], 0))
     check("free reads are bounded", loop._spends_budget(["read_skill"], loop.FREE_SKILL_READS))
     check("mixed iteration spends", loop._spends_budget(["read_skill", "check_time"], 0))
@@ -288,25 +438,29 @@ def test_tools_and_budget() -> None:
 
 if __name__ == "__main__":
     before = _snapshot(REAL_SKILLS)
-    real = (docs.DOCS_DIR, skills.ALLOWLIST_FILE, skills.AUDIT_LOG)
+    real = (docs.DOCS_DIR, skills.ALLOWLIST_FILE, skills.AUDIT_LOG, skills.RUNS_DIR)
     real_data = [p.stat().st_mtime_ns if p.exists() else None for p in real[1:]]
     with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as data:
         docs.DOCS_DIR = Path(d)
         skills.ALLOWLIST_FILE = Path(data) / "script_allowlist.json"
         skills.AUDIT_LOG = Path(data) / "script_audit.log"
+        skills.RUNS_DIR = Path(data) / "script_runs"
         try:
             test_parse()
             test_scan_and_prompt()
             test_read()
             test_write_undo()
+            test_result_comes_back()
             test_approval()
+            test_hash_approval()
             test_interpreters()
             test_run_script()
+            test_jobs()
             test_tools_and_budget()
             test_consent()
         finally:
-            docs.DOCS_DIR, skills.ALLOWLIST_FILE, skills.AUDIT_LOG = real
+            docs.DOCS_DIR, skills.ALLOWLIST_FILE, skills.AUDIT_LOG, skills.RUNS_DIR = real
     check("real desktop Skills folder untouched", _snapshot(REAL_SKILLS) == before)
-    check("real allowlist and audit log untouched",
+    check("real allowlist, audit log and run logs untouched",
           [p.stat().st_mtime_ns if p.exists() else None for p in real[1:]] == real_data)
     print("\n[smoke] all skills checks passed")
