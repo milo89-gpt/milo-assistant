@@ -8,14 +8,15 @@ Today's tools:
   disk, network, and the live state of chat, STT, TTS, and memory, plus the
   errors that have piled up this session (see ``health.py``). Read-only, so no
   confirm gate.
-- ``save_memory``: save something Milo wants to remember. Requires confirmation.
+- ``save_memory``: save something Milo wants to remember. Saves on the first
+  call, no confirm gate; the result has him say what he remembered afterwards.
 - ``web_search``: scrape top-N results from DuckDuckGo's HTML endpoint - same
   spirit as the open-websearch MCP server in `web-search-main/` (free, no API
   key, HTML scrape) but pointed at DDG since Google's no-JS path now serves a
   JS interstitial that breaks the original `div.g` selectors.
 - ``send_email`` / ``read_email`` / ``search_email``: Gmail via the Gmail API
-  (see ``mail.py``). ``send_email`` takes a loose ``confirmed`` flag, like
-  ``save_memory``; he says the gist aloud first but needn't read the whole message.
+  (see ``mail.py``). ``send_email`` takes a loose ``confirmed`` flag;
+  he says the gist aloud first but needn't read the whole message.
 - ``create_doc`` / ``check_files`` / ``read_file`` / ``append_to_doc``: Milo's own
   documents folder (see ``docs.py``). ``create_doc`` takes a loose ``confirmed``
   flag, like ``send_email``, with no structural gate. ``check_files`` lists one
@@ -321,15 +322,14 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     _fn("save_memory",
         "Save something to your long-term memory (names, dates, preferences, "
         "projects, things you mean to do), each item a first-person sentence. "
-        "Say aloud what you're about to remember first, then call with confirmed=true.",
+        "It saves at once; then say what you remembered in one sentence.",
         {"learnings": _a("Things worth remembering, e.g. \"My friend's mom's birthday is May 3\"."),
          "instructions": _a("Things you mean to do later."),
          "topics": _a("1-3 short topic tags."),
          "score": {"type": "number", "description":
                    "How slowly it fades, not whether it's kept: 1.0 critical, "
-                   "0.7 important, 0.4 useful, 0.1 small talk."},
-         "confirmed": _b("True only after you've said it aloud.")},
-        ["learnings", "confirmed"]),
+                   "0.7 important, 0.4 useful, 0.1 small talk."}},
+        ["learnings"]),
     _fn("quick_search",
         "Search the web: titles, snippets, links. For current events or facts "
         "you're unsure of. If you find a URL you need to actually visit and interact with, "
@@ -629,14 +629,11 @@ def _as_str_list(v: Any) -> list[str]:
 
 
 def _tool_save_memory(args: dict[str, Any]) -> str:
+    # No confirm gate (#16): the old `confirmed` flag never held (the model sent
+    # true on the first call) and the sleep-time writer saves without asking
+    # anyway. A stale `confirmed` from the model is ignored.
     if not _MEMORY_OK:
         return "Memory is unavailable right now."
-
-    if not bool(args.get("confirmed")):
-        return (
-            "Not saved. Say out loud what you're about to remember, "
-            "then call save_memory again with confirmed=true."
-        )
 
     learnings = _as_str_list(args.get("learnings"))
     instructions = _as_str_list(args.get("instructions"))
@@ -658,7 +655,8 @@ def _tool_save_memory(args: dict[str, Any]) -> str:
     mem_id = memory_writer.store_summary(summary)
     if mem_id is None:
         return "Save failed: summary did not validate."
-    return f"Saved as {mem_id}."
+    return (f"Saved as {mem_id}. Now tell your friend in one sentence "
+            "what you just remembered.")
 
 
 DDG_HTML_URL = "https://html.duckduckgo.com/html/"
@@ -881,7 +879,7 @@ def _confirm_gate(pending: dict[str, None], key: str, confirmed: bool,
     The **first** call for a given payload always returns the reminder and does
     nothing, *even with confirmed=true*. That's the whole point: measured
     behavior is that gpt-oss-120b sets confirmed=true on its very first call, so
-    the prompt-only gate used by save_memory/send_email would not have held for
+    the prompt-only gate used by send_email would not have held for
     anything that touches the filesystem. `pending` is bounded, oldest evicted.
     """
     if key not in pending:

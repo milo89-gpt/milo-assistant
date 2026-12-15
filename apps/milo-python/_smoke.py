@@ -131,10 +131,13 @@ finally:
     if _bump:
         tools.memory.bump_cold = _bump
 
-# Unconfirmed save must refuse before touching the store.
-sv_unconf = tools.dispatch("save_memory", {"learnings": ["test fact"]})
-ok = isinstance(sv_unconf, str) and "Not saved" in sv_unconf
-print(f"  {'OK ' if ok else 'BAD'} save_unconf -> {sv_unconf!r}")
+# save_memory has no confirm gate (#16): it saves on the first call, so a real
+# save here would write the real store. Check the schema only; the saving cases
+# run against a temp dir in `_smoke_writer.py --offline`.
+_sv = next(t["function"] for t in tools.TOOLS_SCHEMA if t["function"]["name"] == "save_memory")
+ok = ("confirmed" not in _sv["parameters"]["properties"]
+      and "confirmed" not in _sv["parameters"].get("required", []))
+print(f"  {'OK ' if ok else 'BAD'} save_nogate -> schema has no confirmed flag")
 
 # Empty save (confirmed but nothing to save) -> graceful.
 sv_empty = tools.dispatch("save_memory", {"learnings": [], "confirmed": True})

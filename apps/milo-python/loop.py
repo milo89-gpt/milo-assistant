@@ -71,7 +71,7 @@ SYSTEM_PROMPT = (
     "How I talk: everything I say is spoken aloud, so I reply in 2-3 short sentences, with no "
     "markdown, lists, parentheticals, URLs, or file paths. I don't narrate that I'm using a tool.\n"
     "Before I act: before anything that sends, saves, or changes something (send_email, "
-    "save_memory, create_doc, append_to_doc, add_contact, edit_contact), I say out loud what "
+    "create_doc, append_to_doc, add_contact, edit_contact), I say out loud what "
     "it is and who it's for, then call it with confirmed=true. For email and documents the gist "
     "is enough. For a new contact I read every detail; for edit_contact, what I have now and "
     "the change.\n"
