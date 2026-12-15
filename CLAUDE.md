@@ -1902,13 +1902,18 @@ intentionally a separate file.
   current `reply()` call so the Phase 2 summarizer sees clean pairs.
 - The system prompt is composed *fresh each turn* by `_system_message()`
   (base prompt + hot memory block).
-- **In-session rolling history**: each `reply()` ships the last
-  `HISTORY_TURN_PAIRS` (default 10) prior user/assistant pairs plus the
-  current user message via `_recent_history_messages()`. `_history` itself
-  stays unbounded inside an awake session so the memory writer sees the
-  full transcript at sleep; the LLM only sees the recent slice. Cross-
-  session continuity comes from the hot-memory block, not the buffer —
-  `_history` is drained on every sleep.
+- **In-session rolling history**: each `reply()` ships the exchanges since
+  `_history_start` word for word, plus the current user message, up to
+  `HISTORY_MAX_CHARS` together with a short first-person note at the top, via
+  `_recent_history_messages()`. Past that, after he has answered, the oldest
+  half is folded into the note in the background (`compress_old`, the same
+  helper as the task step log); the fold lands only at the next turn's start,
+  so a turn's rounds all see the same history. If the summary fails it falls
+  back to the last `HISTORY_TURN_PAIRS` (10) pairs. `_history` itself stays
+  unbounded inside an awake session so the memory writer sees the full
+  transcript at sleep; the note ends at sleep too. Cross-session continuity
+  comes from the hot-memory block, not the buffer — `_history` is drained on
+  every sleep. After touching any of this, run `_smoke_history.py` (offline).
 - `_speak_goodbye()` is intentionally history-free — the meta-cue prompt
   shouldn't be biased by what his friend just said.
 - For UI changes here (none today; this is a CLI/voice app), prefer to drive
