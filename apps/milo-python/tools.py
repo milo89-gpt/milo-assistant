@@ -48,6 +48,11 @@ Today's tools:
   time ("tomorrow 9am") and code parses them, refusing what it can't read. The
   two that add are refused in a mail turn (``mail_turn()``): only his friend
   schedules.
+- ``wake_me`` / ``tell_friend``: his own timer and his "needs you" email (see
+  ``selfwake.py``, #7). Every limit is enforced there, in code; the address is
+  his friend's from config, never from the model. In a quiet session
+  ``send_email`` goes only to his friend, unless the task is answering a
+  contact's email.
 
 The loop driver in ``loop.py`` reads ``TOOLS_SCHEMA`` and ``MAX_TOOL_CALLS``
 and routes each emitted call through ``dispatch(name, args)``.
@@ -62,6 +67,7 @@ import re
 import sqlite3
 import uuid
 from collections.abc import Callable
+from email.utils import parseaddr
 from datetime import datetime
 from email.utils import getaddresses
 from pathlib import Path
@@ -77,6 +83,7 @@ import health
 import mail
 import history
 import schedule
+import selfwake
 import sessions
 import skills
 import tasks
@@ -332,6 +339,27 @@ def mail_turn():
         yield
     finally:
         _in_mail_turn = prev
+
+
+def current_task() -> dict | None:
+    """The current task's row (id, text, origin, ...), or None."""
+    return _current()
+
+
+def task_id(text: str) -> int | None:
+    t = _list_item(text)
+    return t["id"] if t else None
+
+
+def focus_task(task_id_: int) -> bool:
+    """Make an open, unblocked task current (his own timer for it came due)."""
+    t = tasks.get(task_id_)
+    if not t or t["status"] in ("done", "blocked"):
+        return False
+    cur = _current()
+    if not cur or cur["id"] != t["id"]:
+        tasks.to_front(t["id"])
+    return True
 
 
 def _list_item(text: str) -> dict | None:
@@ -828,7 +856,26 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
          "when": _s("Your friend's words for the time, as for remind."),
          "repeat": _s("Optional, as for remind.")},
         ["task", "when"]),
-    _fn("list_schedule", "What's on your schedule: reminders and scheduled jobs, numbered."),
+    _fn("list_schedule", "What's on your schedule: reminders, scheduled jobs and your own "
+        "timers, numbered."),
+    _fn("wake_me",
+        "Set a timer for yourself: you wake then, alone and quietly, to pick something "
+        "back up, e.g. check for a reply in 30 minutes.",
+        {"when": _s("When, as words: \"in 30 minutes\", \"3pm\", \"tomorrow 9am\"."),
+         "why": _s("What you'll do then, one line."),
+         "task_number": _i("Optional: the task on your list it's for.")},
+        ["when", "why"]),
+    _fn("tell_friend",
+        "When you've woken yourself and nobody is here: email your friend once, when "
+        "you need an answer, you're blocked, or you finished something they asked for. "
+        "Then stop.",
+        {"kind": {"type": "string", "enum": list(selfwake.KINDS),
+                  "description": "needs, or done."},
+         "subject": _s("A few words, e.g. \"which invoice to pay\"."),
+         "did": _s("What you did, starting with a verb."),
+         "need": _s("What you need from your friend (for needs)."),
+         "next": _s("What you'll do next.")},
+        ["kind", "subject", "did", "next"]),
     _fn("cancel_schedule",
         "Cancel reminders or scheduled jobs by their numbers from list_schedule.",
         {"numbers": _a("Numbers from list_schedule.", {"type": "integer"})}, ["numbers"]),
@@ -1331,6 +1378,43 @@ def _tool_list_schedule(args: dict[str, Any]) -> str:
     return "\n".join(f"{i}. {schedule.describe(e)}" for i, e in enumerate(items, 1))
 
 
+def _tool_wake_me(args: dict[str, Any]) -> str:
+    nums = _task_numbers({"numbers": args.get("task_number")})
+    task = None
+    if nums:
+        listed = _load_tasks()
+        if not 1 <= nums[0] <= len(listed):
+            return f"Not set: no task {nums[0]} - the list has {len(listed)}."
+        task = listed[nums[0] - 1]
+    elif str(args.get("why") or "").strip():
+        task = _current()   # a reason given while on a task: the timer picks it up
+    try:
+        e = selfwake.set_timer(str(args.get("when") or ""), str(args.get("why") or ""), task)
+    except schedule.WhenError as err:
+        return f"Not set. {err}"
+    except selfwake.Refused as err:
+        return str(err)
+    return f"My own timer is set for {schedule.spoken_when(e['due_at'])}: {e['text']}."
+
+
+def _tool_tell_friend(args: dict[str, Any]) -> str:
+    try:
+        out = selfwake.tell(str(args.get("kind") or "").strip().lower(),
+                            str(args.get("subject") or ""), str(args.get("did") or ""),
+                            str(args.get("need") or ""), str(args.get("next") or ""),
+                            _current())
+    except selfwake.Refused as err:
+        return str(err)
+    except mail.MailConfigError as e:
+        return f"Not sent - my email isn't set up yet: {e}"
+    except Exception as e:
+        counters.bump(counters.TOOL_ERRORS)
+        reason = getattr(e, "reason", "") or str(e)
+        return f"Not sent - Gmail refused it: {reason}"[:400]
+    request_sleep()   # one email, then stop: the quiet session is over
+    return out + " That's all for now; I stop here."
+
+
 def _tool_cancel_schedule(args: dict[str, Any]) -> str:
     items = schedule.upcoming()
     nums = [n for n in _task_numbers(args) if 1 <= n <= len(items)]
@@ -1578,6 +1662,10 @@ def _tool_send_email(args: dict[str, Any]) -> str:
         )
     if not to:
         return "No recipient given."
+    if (selfwake.quiet() and parseaddr(to)[1].casefold() != mail.friend_address().casefold()
+            and not str((_current() or {}).get("origin") or "").startswith("email from")):
+        return ("Not sent: nobody is here, so I only email my friend now (tell_friend), "
+                "unless I'm answering a contact's email.")
     if not body and not files:
         return "Nothing to send (empty body)."
     ctx = reply_context_for(to)
@@ -2360,6 +2448,8 @@ _HANDLERS = {
     "schedule_task": _tool_schedule_task,
     "list_schedule": _tool_list_schedule,
     "cancel_schedule": _tool_cancel_schedule,
+    "wake_me": _tool_wake_me,
+    "tell_friend": _tool_tell_friend,
     "check_health": _tool_check_health,
     "save_memory": _tool_save_memory,
     "quick_search": _tool_quick_search,

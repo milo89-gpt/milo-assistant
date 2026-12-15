@@ -60,7 +60,7 @@ SNOOZE_MIN = 10     # "Milo, snooze that" moves the reminder this many minutes o
 # (with its daylight-saving rules); the smoke test pins a fixed one.
 LOCAL_TZ: tzinfo | None = None
 
-KINDS = ("reminder", "task")
+KINDS = ("reminder", "task", "self")   # "self": one of his own timers (selfwake.py, #7)
 
 inbox: Queue[dict[str, Any]] = Queue()   # due entries, oldest first
 arrived = threading.Event()              # set after every put, like mailwatch.arrived
@@ -387,7 +387,7 @@ def spoken_repeat(repeat: str) -> str:
 def describe(entry: dict[str, Any], now_: datetime | None = None) -> str:
     """One entry in a line: "Reminder tomorrow at 9 AM: call Mom" /
     "Task Monday at 8 AM, then every Monday: morning briefing"."""
-    head = "Reminder" if entry["kind"] == "reminder" else "Task"
+    head = {"reminder": "Reminder", "self": "My own timer"}.get(entry["kind"], "Task")
     rep = spoken_repeat(entry.get("repeat") or "")
     when = spoken_when(_due_at(entry), now_)
     return f"{head} {when}{', then ' + rep if rep else ''}: {entry['text']}"
@@ -487,12 +487,15 @@ def poll_once(at: datetime | None = None) -> int:
 def take_missed(at: datetime | None = None) -> list[dict[str, Any]]:
     """At startup, before the thread runs: everything that came due while Milo
     wasn't running, oldest first, each claimed so a restart loop never says it
-    again. The caller says them (up to MISSED_MAX). A missed one-off scheduled
+    again. The caller says them (up to MISSED_MAX). His own timers are left
+    pending, so they come due on the thread as usual. A missed one-off scheduled
     task goes on the task list rather than starting by itself; a missed repeat
     just rolls on to its next time."""
     rows = tasks.schedule_due(iso(at or now()))
     missed = []
     for row in rows:
+        if row["kind"] == "self":
+            continue   # his own timer isn't said: it stays due, and the thread runs it quietly
         entry = _entry(row)
         if claim(entry):
             missed.append(entry)

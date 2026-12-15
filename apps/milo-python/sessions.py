@@ -141,8 +141,9 @@ def _rows(sql: str, params: tuple = ()) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def open(trigger: str, *, now: float | None = None) -> dict[str, Any]:  # noqa: A001
+def open(trigger: str, *, now: float | None = None, why: str = "") -> dict[str, Any]:  # noqa: A001
     """Start a session. A session still open is closed first with a code line.
+    ``why`` is what his own timer was for (#7); it leads the stored summary.
 
     Snapshots the counters, so ``close`` can tell how many turns, steps and chat
     requests this session took without loop.py counting anything itself.
@@ -155,6 +156,7 @@ def open(trigger: str, *, now: float | None = None) -> dict[str, Any]:  # noqa: 
     _open = {
         "started_at": time.time() if now is None else now,
         "trigger": trigger,
+        "why": clean(why),
         "base": {k: counters.get(k) for k in
                  (counters.TURNS, counters.TOOL_CALLS, counters.LLM_REQUESTS)},
     }
@@ -197,6 +199,8 @@ def close(summary: str = "", *, task: str = "", ending: str = "slept",
         summary = plain_line(sess["trigger"], task=task, turns=turns, steps=steps,
                              tools_used=tools_used)
         by = "code"
+    if sess.get("why"):
+        summary = f"My timer was for: {sess['why']}. {summary}"
     summary = summary[:SUMMARY_MAX_CHARS]
     started = sess["started_at"]
     ended = max(started, time.time() if now is None else now)
