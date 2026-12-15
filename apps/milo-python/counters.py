@@ -39,6 +39,7 @@ LLM_RETRY = "llm_retry"                 # ...that had to be re-POSTed
 LLM_RATE_LIMIT = "llm_rate_limit"       # ...specifically because of a 429
 LLM_FAIL = "llm_fail"                   # ...that failed for good
 LLM_UNREACHABLE = "llm_unreachable"     # ...that never got a response at all
+LLM_RATE_WAIT = "llm_rate_wait"         # 429s waited out on Groq in a task (patient)
 STT_TRANSCRIPTS = "stt_transcripts"     # utterances transcribed (the denominator)
 STT_CLI_FALLBACK = "stt_cli_fallback"   # ...on the slow whisper-cli path
 TTS_SYNTH_FAIL = "tts_synth_fail"       # a KittenTTS generate() raised

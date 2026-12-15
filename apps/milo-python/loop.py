@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
 from queue import Empty, Queue
@@ -33,6 +33,7 @@ import soundfile as sf  # noqa: E402
 import counters  # noqa: E402
 import docs
 import health
+import history
 import keys
 import listen
 import llm
@@ -74,7 +75,7 @@ SYSTEM_PROMPT = (
     "How I talk: everything I say is spoken aloud, so I reply in 2-3 short sentences, with no "
     "markdown, lists, parentheticals, URLs, or file paths. I don't narrate that I'm using a tool.\n"
     "Before I act: before anything that sends, saves, or changes something (send_email, "
-    "save_memory, create_doc, append_to_doc, add_contact, edit_contact), I say out loud what "
+    "create_doc, append_to_doc, add_contact, edit_contact), I say out loud what "
     "it is and who it's for, then call it with confirmed=true. For email and documents the gist "
     "is enough. For a new contact I read every detail; for edit_contact, what I have now and "
     "the change.\n"
@@ -151,6 +152,8 @@ TOOL_LABEL_TEXTS: dict[str, str] = {
     "add_task": "Adding to my task list.",
     "clear_tasks": "Clearing my task list.",
     "note_progress": "Noting that's done.",
+    "plan_task": "Planning it out.",
+    "ask_friend": "Asking my friend.",
     "unblock_task": "Unblocking a task.",
     "remind": "Setting a reminder.",
     "schedule_task": "Putting that on my schedule.",
@@ -177,11 +180,13 @@ TOOL_LABEL_TEXTS: dict[str, str] = {
     "add_contact": "Saving a contact.",
     "edit_contact": "Updating a contact.",
     "read_skill": "Reading one of my skills.",
+    "use_tools": "Getting a few more tools out.",
     "write_skill": "Writing a skill for myself.",
     "undo_skill": "Putting that skill back.",
     "run_script": "Running one of my scripts.",
     "pbi_mcp": "Checking Poop Busters.",
     "my_sessions": "Checking what I've been up to.",
+    "search_history": "Looking back through my notes.",
 }
 _STALL_AUDIO = None
 _TOOL_LABEL_AUDIO: dict[str, object] = {}
@@ -252,17 +257,46 @@ GOODNIGHT_PROMPT = (
     "own snarky voice before you go."
 )
 
-# In-session rolling history: how many prior (user, assistant) pairs to ship
-# to the LLM alongside the current user message. _history itself stays
-# unbounded inside an awake session so the memory writer sees the full
-# transcript at sleep; this only governs what the LLM sees per turn.
+# In-session rolling history, by size: each turn ships the exchanges since
+# _history_start word for word, up to HISTORY_MAX_CHARS together with the note.
+# Past that, once he has answered, the oldest half of them is folded in the
+# background (compress_old) into a few first-person lines, the note, kept at the
+# top of history until he sleeps. A finished fold only lands at the start of a
+# turn, so the start of the request stays the same within a turn and between
+# folds (cacheable). _history itself stays unbounded inside an awake session so
+# the memory writer sees the full transcript at sleep; this only governs what
+# the LLM sees per turn.
+HISTORY_MAX_CHARS = 4000        # note + word-for-word exchanges sent each turn
+HISTORY_NOTE_MAX_CHARS = 1000   # the note on its own
+HISTORY_NOTE_LINES = 8          # lines one summary may write
+HISTORY_NOTE_MAX_TOKENS = 512   # the summary's output cap (reasoning counts against it)
+HISTORY_NOTE_TIMEOUT_S = 20
+HISTORY_NOTE_PROMPT = (
+    "I'm keeping a short note of a long talk with my friend, so I don't lose the start of it.\n"
+    "My note so far:\n{note}\n\n"
+    "The older part of the talk, to fold into the note:\n{talk}\n\n"
+    "Rewrite the note as up to {n} short lines in my own words, first person "
+    "(e.g. \"Earlier we talked about the trip to Denver\", \"My friend's dog is called Biscuit\"). "
+    "Keep every name, number, date and decision from the note and the talk; drop small talk. "
+    'JSON: {{"note": [...]}}')
+# Fallback while no fold has landed, or the summary failed: the old cut, the last
+# HISTORY_TURN_PAIRS prior exchanges plus the current one.
 HISTORY_TURN_PAIRS = 10
+_history_note: list[str] = []   # older exchanges, folded into a few lines
+_history_start = 0              # _history index where the word-for-word part starts
+_history_gen = 0                # bumped at sleep, so a fold still running is dropped
+_fold_thread: threading.Thread | None = None
+_fold_done: tuple | None = None # (gen, start, note, messages folded), for the next turn
 
 # Tool trail: tool calls and results never reach _history, so after a long run
 # the next turn has no idea what was done. Each assistant entry instead carries a
 # one-line "trail" (a separate key, so memory_writer ignores it) that
 # _recent_history_messages folds into the text the LLM sees.
-TRAIL_RESULT_CHARS = 80
+# A step's result keeps its start and its end (ids tend to sit at the start, the
+# outcome at the end), not just its first characters.
+TRAIL_RESULT_HEAD = 60
+TRAIL_RESULT_TAIL = 60
+TRAIL_RESULT_CHARS = TRAIL_RESULT_HEAD + 1 + TRAIL_RESULT_TAIL  # longer than this is cut
 TRAIL_MAX_CHARS = 400
 TASK_SEED_MIN_CALLS = 2   # a turn out of steps this busy, with no task set, gets one seeded
 _seeded_task = ""         # the task code seeded, cleared when he finishes with text
@@ -272,7 +306,23 @@ FREE_SKILL_READS = 2     # read_skill-only iterations per turn that don't spend 
 # Rounds: while a task is set, a turn that runs out of steps keeps going in a fresh
 # round instead of stopping, with a one-line spoken check-in between rounds.
 TASK_BATCHES = 10         # rounds of MAX_TOOL_CALLS steps one turn may run while a task is set
-TASK_LOG_MAX_CHARS = 2000 # trail carried into the next round (newest kept)
+TASK_LOG_MAX_CHARS = 2000 # whole note carried into the next round: facts + newest steps
+# Long jobs: past TASK_LOG_MAX_CHARS the oldest half of the step log is folded into
+# a short list of facts (compress_old) at a round or resume boundary, so an id
+# found in round 1 is still there in round 6. Facts last until his friend speaks
+# a new request or Milo sleeps. A failed summary falls back to the tail cut.
+TASK_FACTS_MAX_CHARS = 600     # all facts together; oldest dropped past this
+TASK_FACT_MAX_CHARS = 160      # one fact
+TASK_FACTS_PER_SUMMARY = 6     # facts one summary request may add
+TASK_FACTS_MAX_TOKENS = 512    # the summary's output cap (reasoning counts against it)
+TASK_FACTS_TIMEOUT_S = 20      # the summary is skipped, not waited on, past this
+TASK_FACTS_PROMPT = (
+    "I'm partway through a job: {task}\n"
+    "These are my oldest steps, as tool(arguments) -> result:\n{steps}\n\n"
+    "From these steps, list up to {n} facts I will need later: exact ids, names, paths, "
+    "numbers, choices. Write each as my own short note, in first person "
+    "(e.g. \"The customer's id is 4412\"). Only facts the steps show. "
+    'JSON: {{"facts": [...]}}')
 BATCH_CHECKIN_NUDGE = (
     "(You've used this round's steps. In one short sentence, tell my friend where the "
     "task stands. You'll carry on right after, so don't ask whether to keep going.)")
@@ -287,6 +337,26 @@ CONTINUE_NUDGE = (
     "it, and note_progress each step as it succeeds. When it's finished, clear it "
     "(clear_tasks with its number for a list task, set_task with an empty task "
     "otherwise), then tell my friend it's done.)")
+# Plan first (#10): a job that reaches a second round with no plan is asked for
+# one, once per task (tools.plan_nudge_due keeps the flag). A plan is help, not a
+# gate: if he ignores this, the job carries on as before.
+PLAN_NUDGE = (
+    "(This job is taking more than one round and has no plan yet. Before the next step, "
+    "write one with plan_task: the steps left, in order, one short line each.)")
+
+
+def _continue_nudge() -> str:
+    """CONTINUE_NUDGE, plus the warning when the plan's next step has failed twice."""
+    stuck = tools.stuck_line()
+    return f"{CONTINUE_NUDGE} {stuck}" if stuck else CONTINUE_NUDGE
+
+
+def _checkin_nudge() -> str:
+    """BATCH_CHECKIN_NUDGE, plus where the plan stands when there is one."""
+    count = tools.plan_count()
+    return f"{BATCH_CHECKIN_NUDGE} (My plan: {count}.)" if count else BATCH_CHECKIN_NUDGE
+
+
 # Resume: a turn that ends with a task still set goes straight on into another
 # working turn - no wait, no "picking that back up" phrase, no stall phrase - and
 # the model gets the whole run's step log, so it reads as one continuous job.
@@ -295,6 +365,7 @@ CONTINUE_NUDGE = (
 # gets nothing done, stops resuming; then silence means the normal sleep timer.
 MAX_RESUMES = 5
 _run_log: list[str] = []       # every step since his friend last spoke, for continuations
+_run_facts: list[str] = []     # older steps of _run_log, folded into facts (compress_old)
 _resumes = 0                   # resume turns since his friend last spoke
 _resume_blocked = False        # Space, or a resume turn with no progress
 _resuming = False              # inside a resume turn: fold into the last reply
@@ -333,6 +404,11 @@ MAIL_NUDGE = (
     "reply is verified sent, and it can span several rounds and quiet resumes. If I'm "
     "interrupted or run out of steps first, I'll pick it back up, so don't clear it "
     "early.)")
+# A mail that answers the question one of {name}'s jobs is parked on (#12).
+MAIL_ANSWER_NOTE = (
+    "\n(This email answers the question I asked {name} about '{task}'. That job is "
+    "current again with the answer on it: I carry on with it from my notes instead of "
+    "setting a new task, and reply to {name} with the result when it's done.)")
 
 # A scheduled task (schedule.py) that came due: announced by code in one line, set
 # as the current task, then this turn starts it. From here it is any task: rounds,
@@ -697,17 +773,20 @@ def _context_line() -> str:
 
 
 def _system_message() -> str:
-    """Compose the LLM system prompt: base + skills list + temporal context +
-    Phase 3 hot memory.
+    """Compose the LLM system prompt: base + skills list + Phase 3 hot memory +
+    temporal context (clock, tasks, working-on) last.
     
     The skills list is rescanned every turn (a dozen stats), which is what makes
-    a skill written last turn, or edited in Notepad, live on the next turn. It sits before
-    the clock line because it changes far less and is more stable.
+    a skill written last turn, or edited in Notepad, live on the next turn. Stable
+    parts go first and the clock line, which changes every minute, goes last, so a
+    local server's prompt cache reuses everything in front of it.
     """
     parts = [SYSTEM_PROMPT]
     skill_block = skills.prompt_block()
     if skill_block:
         parts.append(skill_block)
+    if _memory_block:
+        parts.append(_memory_block)
     
     # Background script status
     script_status = skills.get_active_scripts_status()
@@ -721,11 +800,12 @@ def _system_message() -> str:
         parts[-1] += f" Working on: {tools.get_task()}."
         if tools.progress_line():
             parts[-1] += f" {tools.progress_line()}"
-    earlier = sessions.prompt_block()   # after the clock line: the cached prefix is above
+    # His last few sessions (#6). Their ages move by the minute like the clock
+    # line, so they sit after it, with the other parts that change; everything
+    # stable (#20) is above.
+    earlier = sessions.prompt_block()
     if earlier:
         parts.append(earlier)
-    if _memory_block:
-        parts.append(_memory_block)
     return "\n\n".join(parts)
 
 def _check_scripts_and_wake() -> bool:
@@ -741,8 +821,10 @@ def _check_scripts_and_wake() -> bool:
 
 
 def _recent_history_messages() -> list[dict]:
-    """Last `HISTORY_TURN_PAIRS` prior pairs from `_history`, plus the current
-    user message (which the caller is expected to have already appended).
+    """The note (if any), then the exchanges since `_history_start` word for word,
+    ending with the current user message (which the caller is expected to have
+    already appended). Over HISTORY_MAX_CHARS -- no fold has landed yet, or the
+    summary failed -- it falls back to the last HISTORY_TURN_PAIRS prior pairs.
 
     `_history` only contains final clean user/assistant text — never tool
     calls or tool results — so this list is safe to feed straight into the
@@ -750,20 +832,92 @@ def _recent_history_messages() -> list[dict]:
     """
     if not _history:
         return []
-    max_msgs = 2 * HISTORY_TURN_PAIRS + 1
-    out = []
-    for m in _history[-max_msgs:]:
+    exchanges = _history_exchanges()
+    note = _note_message(_history_note)
+    if len(note) + len("\n".join(map(_exchange_text, exchanges))) > HISTORY_MAX_CHARS:
+        exchanges = exchanges[-(HISTORY_TURN_PAIRS + 1):]
+    out = [{"role": "assistant", "content": note}] if note else []
+    return out + [m for ex in exchanges for m in ex]
+
+
+def _history_exchanges() -> list[list[dict]]:
+    """`_history` from `_history_start` as exchanges -- a user message and what
+    followed it -- each message ready to send (trail folded in). A fold takes
+    whole exchanges, never part of one."""
+    out: list[list[dict]] = []
+    for m in _history[_history_start:]:
         content = m["content"]
         if m.get("trail"):
             content = f"{content}\n(What I did: {m['trail']})".strip()
-        out.append({"role": m["role"], "content": content})
+        if m["role"] == "user" or not out:
+            out.append([])
+        out[-1].append({"role": m["role"], "content": content})
     return out
+
+
+def _exchange_text(ex: list[dict]) -> str:
+    return "\n".join(f"{'Friend' if m['role'] == 'user' else 'Me'}: {m['content']}" for m in ex)
+
+
+def _note_message(note: list[str]) -> str:
+    return f"(Earlier in this talk: {' '.join(note)})" if note else ""
+
+
+def _summarize_history(note: list[str], old: list[str]) -> list[str]:
+    """compress_old's summary for the conversation: one small JSON request, no
+    system prompt and no tool schemas, that rewrites the note with the oldest
+    exchanges folded in. Raises on any failure; compress_old falls back."""
+    prompt = HISTORY_NOTE_PROMPT.format(note="\n".join(note) or "(nothing yet)",
+                                        talk="\n".join(old), n=HISTORY_NOTE_LINES)
+    # background=True (#20, PR #31) goes here once that's in this branch's base.
+    obj = chat_once_json([{"role": "user", "content": prompt}],
+                         max_tokens=HISTORY_NOTE_MAX_TOKENS, timeout=HISTORY_NOTE_TIMEOUT_S)
+    lines = obj.get("note") if isinstance(obj, dict) else None
+    if not isinstance(lines, list) or not any(isinstance(x, str) and x.strip() for x in lines):
+        raise ValueError("no note in the reply")
+    return lines[:HISTORY_NOTE_LINES]
+
+
+def _start_history_fold() -> None:
+    """After he has answered: if history has passed HISTORY_MAX_CHARS, fold its
+    oldest exchanges into the note in the background. Never waits and never
+    raises; the result lands at the next turn's start (_apply_history_fold)."""
+    global _fold_thread
+    if _fold_thread is not None and _fold_thread.is_alive():
+        return
+    exchanges = _history_exchanges()
+    items = [_exchange_text(ex) for ex in exchanges]
+    room = HISTORY_MAX_CHARS - len(_note_message(_history_note))
+    if len(items) < 2 or len("\n".join(items)) <= room:
+        return
+    gen, start, note = _history_gen, _history_start, list(_history_note)
+
+    def _run():
+        global _fold_done
+        new, n = compress_old(items, room, [], lambda old: _summarize_history(note, old),
+                              facts_max=HISTORY_NOTE_MAX_CHARS, sep="\n")
+        if n and new:
+            _fold_done = (gen, start, new, sum(len(ex) for ex in exchanges[:n]))
+
+    _fold_thread = threading.Thread(target=_run, name="history-fold", daemon=True)
+    _fold_thread.start()
+
+
+def _apply_history_fold() -> None:
+    """At a turn's start only: take a finished fold, if one is waiting and still
+    matches (no sleep since, same start). A fold still running is left alone."""
+    global _fold_done, _history_note, _history_start
+    if _fold_thread is None or _fold_thread.is_alive() or _fold_done is None:
+        return
+    (gen, start, note, n_msgs), _fold_done = _fold_done, None
+    if gen == _history_gen and start == _history_start:
+        _history_note, _history_start = note, start + n_msgs
 
 
 def _trail_item(name: str, args: str, result: str, failed: bool) -> str:
     res = " ".join((result or "").split())
     if len(res) > TRAIL_RESULT_CHARS:
-        res = res[:TRAIL_RESULT_CHARS - 1] + "…"
+        res = res[:TRAIL_RESULT_HEAD] + "…" + res[-TRAIL_RESULT_TAIL:]
     return f"{name}({_fmt_args(args)}) -> {'FAILED: ' if failed else ''}{res}"
 
 
@@ -998,13 +1152,17 @@ def _fmt_args(raw: str) -> str:
     return out if len(out) <= 60 else out[:59] + "…"
 
 
-def reply(transcript: str, *, resume: bool = False) -> str | None:
+def reply(transcript: str, *, resume: bool = False, patient: bool = False) -> str | None:
     """One spoken turn, timed end to end. ``resume`` is a turn Milo starts on
-    his own to keep working on a set task (see MAX_RESUMES). Returns "sleep"
-    if the turn requested to go to sleep, otherwise None."""
+    his own to keep working on a set task (see MAX_RESUMES). ``patient`` (and
+    every resume) waits out Groq's per-minute rate limits instead of falling
+    back to local (llm.new_turn). Returns "sleep" if the turn requested to go to
+    sleep, otherwise None."""
     global _resuming, _turn_interrupted
     t0 = time.monotonic()
-    llm.new_turn()  # every turn tries Groq first, even if the last fell back
+    # Every turn tries Groq first, even if the last fell back. Space or Enter
+    # (keys.interrupt) ends a rate-limit wait at once.
+    llm.new_turn(patient=resume or patient, should_stop=keys.interrupt.is_set)
     # Space only interrupts while this is set; typed keys are buffered but not
     # drawn while it's set, so they can't splice into Milo's sentence.
     keys.interrupt.clear()
@@ -1028,6 +1186,8 @@ def reply(transcript: str, *, resume: bool = False) -> str | None:
         # blocks on its player thread's join() until audio_q has drained, so we
         # cannot reach this finally while sound is still coming out.
         ui.turn_time(time.monotonic() - t0)
+    if result != "sleep":
+        _start_history_fold()   # between turns, after he has answered
     return result
 
 
@@ -1205,23 +1365,101 @@ def _next_batch(batch: int, task: str, calls: int, failed: int) -> bool:
     return bool(task) and batch < TASK_BATCHES and calls > failed
 
 
-def _log_text(steps: list[str]) -> str:
+def compress_old(items: list[str], budget: int, facts: list[str],
+                 summarize: Callable[[list[str]], list[str]], *,
+                 facts_max: int = TASK_FACTS_MAX_CHARS, sep: str = "; ") -> tuple[list[str], int]:
+    """Compress the old part, keep the new part.
+
+    When `facts` and `items`, each joined with `sep`, come to more than `budget`
+    characters, the oldest half of `items` goes to `summarize(old_items)`, which
+    returns short fact strings. Those join `facts`: whitespace squashed, each cut
+    to TASK_FACT_MAX_CHARS, deduped by lowercase (an old fact keeps its place),
+    and the oldest dropped while they pass `facts_max`.
+
+    Returns `(new_facts, n)`: the first `n` items were folded in. The caller drops
+    `items[:n]`, or moves its own start index past them, and keeps the rest word
+    for word. Changes neither list.
+
+    Never raises: if everything fits, or `summarize` fails, it returns
+    `(facts, 0)` and the caller falls back to its own tail cut, so a summary is
+    never the reason a job dies. Used for the task step log (`_fold_steps`);
+    built to be reused for the rolling conversation history.
+    """
+    n = len(items) // 2
+    if n == 0 or len(sep.join(facts)) + len(sep.join(items)) <= budget:
+        return list(facts), 0
+    try:
+        new = summarize(items[:n])
+    except Exception as e:
+        ui.note(f"couldn't summarize the older part ({type(e).__name__}: {e}) - keeping the newest")
+        return list(facts), 0
+    merged: list[str] = []
+    seen: set[str] = set()
+    for f in [*facts, *(new if isinstance(new, list) else [])]:
+        if not isinstance(f, str):
+            continue
+        f = " ".join(f.split())
+        if len(f) > TASK_FACT_MAX_CHARS:
+            f = f[:TASK_FACT_MAX_CHARS - 1] + "…"
+        if f and f.lower() not in seen:
+            seen.add(f.lower())
+            merged.append(f)
+    while merged and len(sep.join(merged)) > facts_max:
+        merged.pop(0)
+    return merged, n
+
+
+def _summarize_steps(steps: list[str]) -> list[str]:
+    """compress_old's summary for the step log: one small JSON request, no system
+    prompt and no tool schemas (a few hundred tokens against Groq's per-minute
+    limit). Raises on any failure; compress_old falls back."""
+    prompt = TASK_FACTS_PROMPT.format(task=tools.get_task() or "(none set)",
+                                      steps="\n".join(steps), n=TASK_FACTS_PER_SUMMARY)
+    obj = chat_once_json([{"role": "user", "content": prompt}],
+                         max_tokens=TASK_FACTS_MAX_TOKENS, timeout=TASK_FACTS_TIMEOUT_S)
+    facts = obj.get("facts") if isinstance(obj, dict) else None
+    if not isinstance(facts, list):
+        raise ValueError("no facts list in the reply")
+    return facts[:TASK_FACTS_PER_SUMMARY]
+
+
+def _fold_steps(steps: list[str]) -> None:
+    """At a round or resume boundary only: once the carried note would pass
+    TASK_LOG_MAX_CHARS, fold the oldest steps into _run_facts and drop them
+    from `steps` (the run's _run_log)."""
+    global _run_facts
+    room = TASK_LOG_MAX_CHARS - len(_log_text([], ["x"]))   # the note's own labels
+    _run_facts, n = compress_old(steps, room, _run_facts, _summarize_steps)
+    del steps[:n]
+
+
+def _log_text(steps: list[str], facts: list[str] = ()) -> str:
+    """The note carried into the next round or resume turn, at most
+    TASK_LOG_MAX_CHARS: the facts from older steps, then the recent steps word
+    for word, tail-cut (newest kept) if they still don't fit."""
+    head = (f"What I know so far: {'; '.join(facts)}. " if facts else "") + "What I did so far: "
+    room = TASK_LOG_MAX_CHARS - len(head)
     log = "; ".join(steps)
-    if len(log) > TASK_LOG_MAX_CHARS:
-        log = "…" + log[-(TASK_LOG_MAX_CHARS - 1):]  # newest steps matter most
-    return log
+    if len(log) > room:
+        log = "…" + log[-(room - 1):]  # newest steps matter most
+    return head + log
 
 
-def _batch_messages(said: list[str], steps: list[str]) -> list[dict]:
+def _batch_messages(said: list[str], steps: list[str], plan_nudge: bool = False) -> list[dict]:
     """A fresh, small message list for the next round. The full list from the last
-    round would resend every tool result, which is what blows the token limits."""
+    round would resend every tool result, which is what blows the token limits.
+    `plan_nudge` (the first round boundary) asks for a plan if the task has none."""
     note = " ".join(s for s in said if s)
+    _fold_steps(steps)
+    nudge = _continue_nudge()
+    if plan_nudge and tools.plan_nudge_due():
+        nudge += f" {PLAN_NUDGE}"
     return [
         {"role": "system", "content": _system_message()},
         *_recent_history_messages(),  # ends with this turn's transcript
         {"role": "assistant",
-         "content": f"{note}\n(What I did so far: {_log_text(steps)})".strip()},
-        {"role": "user", "content": CONTINUE_NUDGE},
+         "content": f"{note}\n({_log_text(steps, _run_facts)})".strip()},
+        {"role": "user", "content": nudge},
     ]
 
 
@@ -1231,9 +1469,10 @@ def _continue_messages() -> list[dict]:
     so to the model it's the next round of one job."""
     msgs = [{"role": "system", "content": _system_message()}, *_recent_history_messages()]
     if len(msgs) > 1 and msgs[-1]["role"] == "assistant" and _run_log:
+        _fold_steps(_run_log)
         msgs[-1] = {"role": "assistant", "content":
-                    f"{_history[-1]['content']}\n(What I did so far: {_log_text(_run_log)})".strip()}
-    msgs.append({"role": "user", "content": CONTINUE_NUDGE})
+                    f"{_history[-1]['content']}\n({_log_text(_run_log, _run_facts)})".strip()}
+    msgs.append({"role": "user", "content": _continue_nudge()})
     return msgs
 
 
@@ -1250,20 +1489,25 @@ def _reply(transcript: str) -> None:
     Tool-call assistant turns and tool results are kept only within this call
     so the Phase 2 summarizer continues to see clean user/assistant pairs.
     """
-    global _turn_calls, _turn_failed, _seeded_task, _run_log
+    global _turn_calls, _turn_failed, _seeded_task, _run_log, _run_facts
     _turn_calls = _turn_failed = 0
     counters.bump(counters.TURNS)
+    _apply_history_fold()   # only here, so every round of a turn sees the same history
     if _resuming:
         # A continuation of the same job: the nudge goes to the model but never
         # into _history, so the memory writer never sees it.
         messages: list[dict] = _continue_messages()
     else:
         _run_log = []   # a new request starts a new run
+        _run_facts = []
         _history.append({"role": "user", "content": transcript})
         messages = [
             {"role": "system", "content": _system_message()},
             *_recent_history_messages(),
         ]
+    # Which tool groups ship this turn (#9): picked from what was said, sticky for the job.
+    groups = tools.open_groups("" if _resuming else transcript, new_job=not _resuming)
+    ui.note("tools: core + " + (", ".join(sorted(groups)) or "nothing else"))
     # "Let me think..." is for the start of a job; a continuation goes straight on.
     stall_played = _resuming
     last_content: list[str] = []
@@ -1283,13 +1527,16 @@ def _reply(transcript: str) -> None:
         batch += 1
         budget_used = free_used = empty_retries = 0
         batch_calls = batch_failed = 0
-        messages = _batch_messages(said, _run_log)
-        llm.new_turn()  # each round tries Groq again; fallback is sticky per turn
+        messages = _batch_messages(said, _run_log, plan_nudge=batch == 2)
+        # Each round tries Groq again (fallback is sticky per turn). A second
+        # round is a task, so it waits out a per-minute rate limit (#8).
+        llm.new_turn(patient=True, should_stop=keys.interrupt.is_set)
         ui.status(f"still working - round {batch} of {TASK_BATCHES}")
 
     for turn_i in itertools.count():
         # Once the budget is spent, drop tools so the model is forced to answer in text.
-        tools_arg = tools.TOOLS_SCHEMA if budget_used < tools.MAX_TOOL_CALLS else None
+        tools_arg = (tools.schema_for(tools.active_groups())
+                     if budget_used < tools.MAX_TOOL_CALLS else None)
         tool_calls: dict[int, dict] = {}
         content_buf: list[str] = []
         spoken: list[str] = []
@@ -1332,6 +1579,10 @@ def _reply(transcript: str) -> None:
 
         try:
             speak_streaming(gen(), spoken)
+        except llm.WaitInterrupted:
+            # Space or Enter during a rate-limit wait: nothing was streamed yet.
+            _record_interrupted(spoken, trail)
+            return
         except requests.RequestException as e:
             ui.error(f"llm error: {e}",
                      f"endpoint: {llm.BASE_URL}",
@@ -1445,6 +1696,9 @@ def _reply(transcript: str) -> None:
                 failed = (counters.get(counters.TOOL_ERRORS) > errors_before
                           or result.startswith(f"Tool {name!r} failed"))
             ui.result(result, failed=failed)
+            # A failure counts against the plan's next step; the second one says
+            # so right in the result, before he can try it a third time.
+            stuck = tools.step_failed() if failed else ""
             trail.append(_trail_item(name, args, result, failed))
             _run_log.append(trail[-1])
             batch_calls += 1
@@ -1460,7 +1714,7 @@ def _reply(transcript: str) -> None:
             messages.append({
                 "role": "tool",
                 "tool_call_id": atc["id"],
-                "content": result,
+                "content": f"{result}\n{stuck}" if stuck else result,
             })
 
         if tools_arg is None:
@@ -1489,7 +1743,7 @@ def _reply(transcript: str) -> None:
         if (budget_used >= tools.MAX_TOOL_CALLS
                 and _next_batch(batch, tools.get_task(), batch_calls, batch_failed)):
             # Another round follows, so the text-only pass is a short check-in.
-            messages.append({"role": "user", "content": BATCH_CHECKIN_NUDGE})
+            messages.append({"role": "user", "content": _checkin_nudge()})
 
     # Loop exhausted without a clean text answer (model kept asking for tools
     # even on the final iteration). Record whatever content we last streamed.
@@ -1546,13 +1800,39 @@ def _can_resume(task: str, resumes: int, blocked: bool) -> bool:
     return bool(task) and resumes < MAX_RESUMES and not blocked
 
 
+def _say_aloud(text: str) -> None:
+    """A line of his own that code says, outside a turn (a parked task's question)."""
+    keys.interrupt.clear()
+    keys.speaking.set()
+    try:
+        speak_streaming(iter([text]))
+    except Exception as e:
+        ui.warn(f"tts failed: {type(e).__name__}: {e}")
+    finally:
+        ui.stream_end()
+        keys.speaking.clear()
+        keys.interrupt.clear()
+
+
 def _friend_turn(transcript: str) -> None:
-    """A turn his friend started. Speaking up resets the resume budget."""
+    """A turn his friend started. Speaking up resets the resume budget. If he
+    asked a question aloud this session and it's still open, this is the answer
+    (#12); otherwise a question still waiting on his friend is said first."""
     global _resumes, _resume_blocked
     _resumes = 0
     # Print current local time as a timestamp in the UI (not spoken)
     ui.note(f"[{datetime.now().strftime('%I:%M %p')}]")
+    raised = None
+    answered = tools.take_answer(transcript)
+    if answered:
+        ui.status(f"taken as the answer - back on '{answered}'")
+    else:
+        raised = tools.question_to_raise()
+        if raised:
+            _say_aloud(raised[1])
     go_sleep = reply(transcript)
+    if raised and _history and _history[-1]["role"] == "assistant":
+        _history[-1]["content"] = f"{raised[1]} {_history[-1]['content']}".strip()
     if go_sleep == "sleep":
         # Return to main()'s awake loop to trigger the sleep transition
         # But we are in a function called by main(), so we need to signal it.
@@ -1581,9 +1861,16 @@ def _resume_task() -> None:
             and tools.is_list_task(task)):
         tid = tools.task_id(task)
         if tools.fail_task(task):
-            ui.warn(f"stuck on '{task}' - blocked")
-            # Alone, nobody hears that he's stuck: his friend gets it by email.
-            selfwake.note_need(f"help with \"{task}\" - I got stuck on it", tid)
+            question = tools.take_strike_question()
+            ui.warn(f"stuck on '{task}' - " + ("parked with a question" if question else "blocked"))
+            if question and tools.friend_present:
+                _say_aloud(question)
+                if _history and _history[-1]["role"] == "assistant":
+                    _history[-1]["content"] = f"{_history[-1]['content']} {question}".strip()
+            else:
+                # Alone (a quiet session, #7), nobody hears it: his friend gets it by
+                # email when the session ends. note_need does nothing outside one.
+                selfwake.note_need(question or f"help with \"{task}\" - I got stuck on it", tid)
         else:
             ui.status(f"stuck on '{task}' - strike {tools.strikes(task)} of {tools.TASK_MAX_FAILS}")
         _resumes, _resume_blocked = 0, not tools.get_task()
@@ -1620,15 +1907,24 @@ def _mail_turn(item: dict) -> str | None:
         keys.interrupt.clear()
         ui.status("mail reply skipped - interrupted")
         return
-    re_subject = subject if subject.lower().startswith("re:") else f"Re: {subject or 'your email'}"
-    parked = tools.park_tasks(f"email from {name}")   # his friend's tasks wait, kept
+    re_subject = mail.reply_subject(subject)
+    # A job of theirs parked on a question to them: this mail is the answer (#12).
+    answered = tools.take_email_answer(name, msg.get("body") or "")
+    parked = tools.park_tasks(f"email from {name}",   # his friend's tasks wait, kept
+                              keep=answered["id"] if answered else None)
+    # A send_email to the sender during this turn is a reply in the same thread.
+    tools.set_reply_context(msg)
+    nudge = MAIL_NUDGE.format(name=name, addr=msg.get("from_email", ""),
+                              subject=subject or "(no subject)",
+                              body=msg.get("body") or "(empty)",
+                              re_subject=re_subject)
+    if answered:
+        nudge += MAIL_ANSWER_NOTE.format(name=name, task=answered["text"])
     try:
         with tools.mail_turn():   # an email can't put things on his schedule
-            reply(MAIL_NUDGE.format(name=name, addr=msg.get("from_email", ""),
-                                    subject=subject or "(no subject)",
-                                    body=msg.get("body") or "(empty)",
-                                    re_subject=re_subject))
+            reply(nudge, patient=True)
     finally:
+        tools.set_reply_context(None)
         tools.unpark_tasks(parked)   # unfinished email task stays current; else the friend's is back
         # Mail isn't the friend speaking, so the resume budget starts over; a turn
         # that did nothing, or was cut off with Space, doesn't loop.
@@ -1860,10 +2156,17 @@ def _announce_missed() -> None:
 def _on_sleep_or_exit(ending: str = "slept") -> None:
     """Drain `_history` into a memory summary and close the session. Called at
     sleep, when a meeting starts, and at loop exit."""
-    global _history, _resumes, _resume_blocked, _seeded_task, _friend_present
+    global _history, _resumes, _resume_blocked, _seeded_task, _run_log, _run_facts
+    global _history_note, _history_start, _history_gen, _fold_done, _friend_present
     _resumes, _resume_blocked, _friend_present = 0, False, False
+    # The note ends with the talk; a fold still running is dropped by the gen bump.
+    _history_note, _history_start, _fold_done = [], 0, None
+    _history_gen += 1
+    _run_log, _run_facts = [], []   # the step log and facts end at sleep; the task's steps stay in tasks.db
+    tools.reset_groups()          # tool groups stick for a job, never past sleep
     task = tools.get_task()
     _seeded_task = ""   # the task itself stays: it and its steps survive sleep (tasks.db)
+    tools.forget_asked()   # an unanswered question is asked again next wake
     line = ""
     try:
         if _history and _MEMORY_OK:
@@ -1878,9 +2181,15 @@ def _on_sleep_or_exit(ending: str = "slept") -> None:
             _end_quiet()   # nobody came: a need code noticed goes by email; his voice is back
         finally:
             # Even on a Ctrl-C mid-summary: no line of his own means code writes one.
-            sessions.close(line, task=task, ending=ending,
-                           tools_used=sessions.tools_from_history(_history))
-            _history = []
+            sess = sessions.current()
+            try:
+                sid = sessions.close(line, task=task, ending=ending,
+                                     tools_used=sessions.tools_from_history(_history))
+                # His words, kept for search_history before _history is drained.
+                history.index_session(sid, _history,
+                                      started_at=sess["started_at"] if sess else None)
+            finally:
+                _history = []
 
 
 def capture_and_transcribe(*, onset_timeout: float | None = None,
@@ -2052,7 +2361,7 @@ def _slash_model(arg: str) -> None:
         return
     # Local skips the tools: a cold CPU prefill of the schemas is ~85 s.
     why = llm.probe(choice.base_url, choice.model, choice.reasoning,
-                    None if choice.provider == "local" else tools.TOOLS_SCHEMA)
+                    None if choice.provider == "local" else tools.schema_for())
     if why:
         ui.error(f"can't switch to {choice.ref}", why, "still on " + active)
         return
@@ -2060,6 +2369,12 @@ def _slash_model(arg: str) -> None:
     models.save(choice)
     ui.event(f"model {ui.SEP} {choice.ref}",
              detail="env overrides this on restart" if models.env_pinned() else "saved")
+    if not llm._is_remote(choice.base_url):
+        # Same warm-up startup gives the local fallback: prefill this server's
+        # prompt cache off-thread so the first turn on it isn't a cold prefill.
+        threading.Thread(target=llm.warm_fallback,
+                         args=(_system_message(), tools.TOOLS_SCHEMA),
+                         name="llm-warm", daemon=True).start()
 
 
 # Same idea for /voice's list: the next typed bare number picks from it.
@@ -2176,7 +2491,9 @@ SLASH_HELP = [
     "  /memory [words] - my whole system prompt, or search my older memories",
     "  /health - my vitals, printed instead of read aloud",
     "  /schedule - reminders and scheduled jobs coming up",
+    "  /tasks - my task list, with each plan and where I am in it",
     "  /sessions [days] - what I did each time I was awake (today, or the last N days)",
+    "  /history <words> - find the exact words in past meetings and conversations",
     "  /timers [cancel] - my own timers, or cancel them all",
     "  /silent - toggle: replies are printed, not spoken",
     "  /sleep - same as \"Milo, sleep\"",
@@ -2315,6 +2632,12 @@ def _slash_sessions(arg: str) -> None:
              if rows else "nothing logged")
 
 
+def _slash_history(arg: str) -> None:
+    """/history <words>: what search_history would give him. Read-only."""
+    ui.event("history", detail=arg or "what to look for?")
+    ui.block(history.tool_answer(arg))
+
+
 def _slash_command(text: str) -> str | None:
     """A typed line starting with "/". Never wakes Milo, never reaches the LLM.
     Returns "sleep" when the caller should put him to sleep."""
@@ -2330,16 +2653,21 @@ def _slash_command(text: str) -> str | None:
         _slash_memory(arg)
     elif cmd in ("skills", "skill"):
         _slash_skills(arg)
+    elif cmd == "tasks":
+        ui.event("tasks")
+        ui.block(tools.tasks_report())
     elif cmd == "health":
         ui.event("health")
         ui.block(health.report())
+    elif cmd == "sessions":
+        _slash_sessions(arg)
+    elif cmd == "history":
+        _slash_history(arg)
     elif cmd == "schedule":
         coming = schedule.upcoming()
         ui.event(f"{len(coming)} on my schedule")
         for e in coming:
             ui.result(schedule.describe(e))
-    elif cmd == "sessions":
-        _slash_sessions(arg)
     elif cmd in ("timers", "timer"):
         if arg.lower() == "cancel":
             ui.event("my timers cancelled", detail=str(selfwake.cancel_all()))
@@ -2437,7 +2765,7 @@ def _summarize_minute(segment_text: str, prior_minutes: list[str] | None = None)
     ]
     for attempt in (1, 2):
         try:
-            obj = chat_once_json(messages)
+            obj = chat_once_json(messages, background=True)
         except Exception as e:
             ui.note(f"meeting: minute summary attempt {attempt} failed: {type(e).__name__}: {e}")
             continue
@@ -2474,7 +2802,7 @@ def _write_report(minutes: list[str], transcript: str) -> str:
     for attempt in (1, 2):
         try:
             obj = chat_once_json(messages, max_tokens=REPORT_MAX_TOKENS,
-                                 timeout=MEETING_FINAL_SUMMARY_TIMEOUT_S)
+                                 timeout=MEETING_FINAL_SUMMARY_TIMEOUT_S, background=True)
         except Exception as e:
             ui.note(f"meeting: report attempt {attempt} failed: {type(e).__name__}: {e}")
             continue
@@ -2500,7 +2828,8 @@ def _summarize_meeting(minutes: list[str], transcript: str = "") -> dict:
     # Give it a generous timeout (the per-minute call keeps the default 60).
     for attempt in (1, 2):
         try:
-            obj = chat_once_json(messages, timeout=MEETING_FINAL_SUMMARY_TIMEOUT_S)
+            obj = chat_once_json(messages, timeout=MEETING_FINAL_SUMMARY_TIMEOUT_S,
+                                 background=True)
         except Exception as e:
             ui.note(f"meeting: final summary attempt {attempt} failed: {type(e).__name__}: {e}")
             continue
@@ -2765,8 +3094,11 @@ def run_meeting_mode() -> None:
     else:
         ui.note("meeting: no speech captured - skipping summary/email/memory")
     # One session for the whole meeting; nothing said means nothing logged.
-    sessions.close(sessions.meeting_line((final.get("topics") or []) if all_lines else []),
-                   ending="meeting ended", turns=len(all_lines), steps=0)
+    meeting_id = sessions.close(
+        sessions.meeting_line((final.get("topics") or []) if all_lines else []),
+        ending="meeting ended", turns=len(all_lines), steps=0)
+    if all_lines:   # searchable by search_history; keyed by file name, so never twice
+        history.index_meeting(transcript_path, all_lines, session_id=meeting_id)
 
     if tf is not None:
         try:
@@ -2845,12 +3177,17 @@ def main() -> int:
             ok=not bad)
     mem = _startup_memory_sweep()
     ui.step("memory", mem or "unavailable - no recall or writeback", ok=bool(mem))
+    # Meeting transcripts not indexed yet (all of them, the first time).
+    backfilled = history.backfill_meetings(MEETING_DIR)
+    if backfilled:
+        ui.note(f"history: indexed {backfilled} meeting transcript(s)")
     # Prime the local fallback's prompt cache off-thread. Cold, the system
     # prompt + tool schemas are ~4.4k tokens = ~85 s of CPU prefill, which
     # would blow the 60 s stream timeout on the first fallback turn; warm, a
     # fallback turn only re-reads the changed tail (clock line + memory, ~12 s).
+    # Core tools only (#9): a turn with more groups on re-reads the tool block.
     threading.Thread(target=llm.warm_fallback,
-                     args=(_system_message(), tools.TOOLS_SCHEMA),
+                     args=(_system_message(), tools.schema_for()),
                      name="llm-warm", daemon=True).start()
     typing = keys.start()
     watching = mailwatch.start()
@@ -2973,8 +3310,10 @@ def main() -> int:
                 # Something already waiting (a half-typed line, queued mail) goes
                 # first; his friend jumps in mid-turn with Space or Enter.
                 resuming = _can_resume(tools.get_task(), _resumes, _resume_blocked)
-                if (resuming and not keys.busy() and mailwatch.inbox.empty()
-                        and schedule.inbox.empty()):
+                # He just asked his friend something: listen once before going on.
+                listen_first = tools.take_just_asked()
+                if (resuming and not listen_first and not keys.busy()
+                        and mailwatch.inbox.empty() and schedule.inbox.empty()):
                     _resume_task()
                     continue
                 ui.status(f"listening - {_awake_timeout_s:.0f}s to sleep")
