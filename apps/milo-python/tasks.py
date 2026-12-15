@@ -379,3 +379,122 @@ def add_done_step(task_id: int, text: str, cap: int) -> list[str]:
                                  [(task_id, n) for n in done[:len(done) - cap]])
         return [r["text"] for r in conn.execute(
             "SELECT text FROM steps WHERE task_id = ? AND done = 1 ORDER BY n", (task_id,))]
+
+
+# ---------------------------------------------------------------------------
+# Schedule: things that happen at a time (reminders and scheduled tasks)
+# ---------------------------------------------------------------------------
+#
+# Its own table in the same tasks.db, created on first use, so the tasks table
+# and its bootstrap stay as they are. A row is one entry on Milo's schedule:
+#
+# - ``kind``: ``reminder`` (only said aloud) or ``task`` (worked as a task).
+# - ``due``: the next time it fires, **UTC** ISO text with seconds, so text order
+#   is time order. ``schedule.py`` turns it into the local time he speaks.
+# - ``repeat``: ``""`` (once), ``daily``, ``weekdays``, ``weekly:<0-6>`` (Monday
+#   is 0) or ``monthly:<1-31>``. The weekday or date lives here, not in ``due``,
+#   so a monthly-on-the-31st that fell on the 28th comes back to the 31st.
+# - ``status``: ``pending`` until a one-off fires or the entry is cancelled. A
+#   repeat stays pending; firing moves ``due`` on and counts ``fired``.
+# - ``task_id``: the task the last firing of a ``task`` entry made.
+#
+# ``schedule_claim`` is the only way an entry fires, and it is conditional on
+# the due time it was queued with, so an entry cancelled or already fired in
+# between is never said or worked twice.
+
+_SCHEDULE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS schedule (
+    id         INTEGER PRIMARY KEY,
+    kind       TEXT    NOT NULL CHECK (kind IN ('reminder', 'task')),
+    text       TEXT    NOT NULL,
+    due        TEXT    NOT NULL,
+    repeat     TEXT    NOT NULL DEFAULT '',
+    origin     TEXT    NOT NULL DEFAULT 'friend',
+    status     TEXT    NOT NULL DEFAULT 'pending'
+               CHECK (status IN ('pending', 'done', 'cancelled')),
+    fired      INTEGER NOT NULL DEFAULT 0,
+    task_id    INTEGER,
+    created_at TEXT    NOT NULL,
+    closed_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS schedule_by_due ON schedule (status, due);
+"""
+
+_SCHEDULE_READY: set[str] = set()
+
+
+@contextlib.contextmanager
+def _schedule_db() -> Iterator[sqlite3.Connection]:
+    with _get_db() as conn:
+        key = str(DB_PATH)
+        if key not in _SCHEDULE_READY:
+            conn.executescript(_SCHEDULE_SCHEMA)
+            cutoff = datetime.fromtimestamp(
+                datetime.now(timezone.utc).timestamp() - KEEP_DONE_DAYS * 86400,
+                timezone.utc).isoformat(timespec="seconds")
+            conn.execute("DELETE FROM schedule WHERE status <> 'pending' AND closed_at < ?",
+                         (cutoff,))
+            _SCHEDULE_READY.add(key)
+        yield conn
+
+
+def schedule_add(kind: str, text: str, due: str, repeat: str = "",
+                 origin: str = "friend") -> int:
+    """One new entry. `due` is UTC ISO text (schedule.py makes it). Returns its id."""
+    with _schedule_db() as conn:
+        cur = conn.execute(
+            "INSERT INTO schedule (kind, text, due, repeat, origin, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)", (kind, text, due, repeat, origin, _now_iso()))
+        return cur.lastrowid
+
+
+def schedule_pending() -> list[dict[str, Any]]:
+    """Every entry still to fire, soonest first. The tools number them in this order."""
+    with _schedule_db() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM schedule WHERE status = 'pending' ORDER BY due, id")]
+
+
+def schedule_due(by: str) -> list[dict[str, Any]]:
+    """Pending entries due at or before `by` (UTC ISO text), oldest first."""
+    with _schedule_db() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM schedule WHERE status = 'pending' AND due <= ? ORDER BY due, id",
+            (by,))]
+
+
+def schedule_get(entry_id: int) -> dict[str, Any] | None:
+    with _schedule_db() as conn:
+        r = conn.execute("SELECT * FROM schedule WHERE id = ?", (entry_id,)).fetchone()
+        return dict(r) if r else None
+
+
+def schedule_cancel(entry_ids: Sequence[int]) -> int:
+    """Cancel pending entries. Returns how many were still pending."""
+    with _schedule_db() as conn:
+        cur = conn.executemany(
+            "UPDATE schedule SET status = 'cancelled', closed_at = ? "
+            "WHERE id = ? AND status = 'pending'", [(_now_iso(), i) for i in entry_ids])
+        return cur.rowcount
+
+
+def schedule_claim(entry_id: int, was_due: str, next_due: str | None) -> bool:
+    """Fire one entry: a repeat moves on to `next_due`, a one-off is done. Only
+    if it is still pending at `was_due`; False means someone got there first
+    (cancelled, or already fired), so the caller says and does nothing."""
+    with _schedule_db() as conn:
+        if next_due:
+            cur = conn.execute(
+                "UPDATE schedule SET due = ?, fired = fired + 1 "
+                "WHERE id = ? AND due = ? AND status = 'pending'", (next_due, entry_id, was_due))
+        else:
+            cur = conn.execute(
+                "UPDATE schedule SET status = 'done', fired = fired + 1, closed_at = ? "
+                "WHERE id = ? AND due = ? AND status = 'pending'", (_now_iso(), entry_id, was_due))
+        return cur.rowcount == 1
+
+
+def schedule_link_task(entry_id: int, task_id: int) -> None:
+    """Remember the task a scheduled-task entry made when it last fired."""
+    with _schedule_db() as conn:
+        conn.execute("UPDATE schedule SET task_id = ? WHERE id = ?", (task_id, entry_id))
