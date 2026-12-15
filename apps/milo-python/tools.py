@@ -784,6 +784,14 @@ def open_groups(said: str, *, new_job: bool) -> frozenset[str]:
     return active_groups()
 
 
+# write_skill / patch_skill's test: run once before the change counts.
+_TEST = {"type": "object", "description": "A test run of one script: it passes when the "
+         "script exits cleanly and its output contains expect.",
+         "properties": {"script": _s("Script file name."),
+                        "args": _a("Arguments to pass."),
+                        "expect": _s("Text the output must contain.")},
+         "required": ["script"]}
+
 TOOLS_SCHEMA: list[dict[str, Any]] = [
     # Every token here ships with every chat request (~73% of the prompt
     # before the trim), so descriptions carry only what changes the model's
@@ -1005,16 +1013,29 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         {"groups": _a("Group names from the list.")}, ["groups"]),
     _fn("write_skill",
         "Save a skill for yourself, or replace one (the old version is kept for "
-        "undo_skill). Read the writing-skills skill first if you have it.",
+        "undo_skill). Read the writing-skills skill first if you have it. With a "
+        "script, give a test: it runs once (your friend okays it) and a failure comes "
+        "back so you can fix it with patch_skill.",
         {"name": _s("Short, lowercase-with-dashes, e.g. \"morning-briefing\"."),
          "description": _s("One line: what it does and when to use it."),
          "body": _s("The steps, in markdown, in your own words."),
          "scripts": {"type": "object", "additionalProperties": {"type": "string"},
                      "description": "Optional scripts: file name -> source. "
                                     ".py, .sh, or .js (no suffix = Python). "
-                                    "Run later with run_script."}},
+                                    "Run later with run_script."},
+         "test": _TEST,
+         "when": _a("A few things your friend might say when they want this skill.")},
         ["name", "description", "body"]),
-    _fn("undo_skill", "Put a skill back to its previous version.",
+    _fn("patch_skill",
+        "Change one exact passage of a skill's SKILL.md or one of its scripts, instead "
+        "of rewriting it. A saved test runs again after a script change.",
+        {"name": _s("The skill's name."),
+         "file": _s("\"SKILL.md\" (the default) or a script's file name."),
+         "find": _s("The exact text to change; it must appear once."),
+         "replace": _s("What goes there instead."),
+         "test": _TEST},
+        ["name", "find", "replace"]),
+    _fn("undo_skill", "Step a skill back one version; each call goes one further back.",
         {"name": _s("The skill's name.")}, ["name"]),
     _fn("run_script",
         "Run a script inside one of your skills and get what it printed. Your friend "
@@ -1125,6 +1146,47 @@ def _remember_task(mem_id: str, content: str, score: float, topic: str, task: st
         ui.warn_once("task-memory", f"task not saved to memory: {type(e).__name__}")
 
 
+# The learn offer (#4): a task that closes after LEARN_MIN_STEPS done steps with
+# no skill read or written for it gets one question in the closing tool's result
+# (code, not a prompt rule, so it's asked). He writes the skill only on a yes.
+# Ported onto the task store (#1): the "skill used" mark is a meta row per task,
+# so it survives sleep with the task, and the offer rides on _close.
+LEARN_MIN_STEPS = 6
+_learn_offered: set[str] = set()   # asked once per task text
+_offers: list[str] = []            # offers from the closes in this call, taken by the tool
+
+
+def _skill_used() -> None:
+    """A skill was read or written for the current task, so closing it is no
+    reason to offer to learn one."""
+    cur = _current()
+    if cur is not None:
+        tasks.set_meta(f"skill_used:{cur['id']}", "1")
+
+
+def skill_used_for(task_id: int) -> bool:
+    return bool(tasks.get_meta(f"skill_used:{task_id}"))
+
+
+def _learn_offer(t: dict) -> str:
+    """The one question, or "", for a task about to close."""
+    steps = [s["text"] for s in t.get("steps") or [] if s.get("done")]
+    if (len(steps) < LEARN_MIN_STEPS or t["text"] in _learn_offered
+            or skill_used_for(t["id"])):
+        return ""
+    return (f" That took {len(steps)} steps and none of my skills covered it. I ask my friend, "
+            "in one sentence, whether to save it as a skill, and write it with write_skill only "
+            "if they say yes; a no or no answer drops it. The steps were: "
+            + "; ".join(steps) + ".")
+
+
+def _take_offer() -> str:
+    """The learn offer from this call's closes (the first one), or ""."""
+    out = _offers[0] if _offers else ""
+    _offers.clear()
+    return out
+
+
 def _proof() -> str:
     """The last real tool's success line, when it was a writer that succeeded."""
     if _last_tool is None:
@@ -1161,10 +1223,15 @@ def _close(t: dict, result: str, why: str) -> str:
         held, result = _before_close(t, result)
         if held:
             return held
+    offer = _learn_offer(t)   # worked out before the close; given only if it closes
     try:
         tasks.close(t["id"], result, why)
     except tasks.TaskError as e:
         return str(e)
+    if offer:
+        _learn_offered.add(t["text"])
+        _offers.append(offer)
+    tasks.set_meta(f"skill_used:{t['id']}", None)
     if _set_id() == t["id"]:
         tasks.set_meta("set_task_id", None)
     _last_error = ""
@@ -1188,7 +1255,7 @@ def _tool_set_task(args: dict[str, Any]) -> str:
         return (f"Not cleared. {refused} Call set_task with task \"\" and result "
                 "\"<one line>\".")
     nxt = get_task()
-    return f"Cleared. Next up: {nxt}" if nxt else "Cleared. Nothing in progress."
+    return (f"Cleared. Next up: {nxt}" if nxt else "Cleared. Nothing in progress.") + _take_offer()
 
 
 def _tool_add_task(args: dict[str, Any]) -> str:
@@ -1219,7 +1286,7 @@ def _tool_clear_tasks(args: dict[str, Any]) -> str:
                 "numbers and a one-line result.")
     refused = [r for r in (_close(t, result, why) for i, t in enumerate(listed, 1) if i in nums) if r]
     cleared = len(nums & set(range(1, before + 1))) - len(refused)
-    return " ".join([f"Cleared {cleared}. {before - cleared} left.", *refused])
+    return " ".join([f"Cleared {cleared}. {before - cleared} left.", *refused]) + _take_offer()
 
 
 def _words(text: str) -> set[str]:
@@ -2363,7 +2430,9 @@ def _skills_safe(fn: Callable[[dict[str, Any]], str]) -> Callable[[dict[str, Any
 
 
 def _tool_read_skill(args: dict[str, Any]) -> str:
-    return skills.read(args.get("name"))
+    out = skills.read(args.get("name"))
+    _skill_used()
+    return out
 
 
 def _tool_use_tools(args: dict[str, Any]) -> str:
@@ -2384,24 +2453,34 @@ def _tool_use_tools(args: dict[str, Any]) -> str:
 
 
 def _tool_write_skill(args: dict[str, Any]) -> str:
-    scripts = args.get("scripts") or None
-    if isinstance(scripts, list):
-        # Some models send [{"name": ..., "source": ...}] instead of a mapping.
-        scripts = {str(s.get("name") or s.get("filename") or ""): s.get("source") or s.get("content")
-                   for s in scripts if isinstance(s, dict)}
-    r = skills.write(args.get("name"), args.get("description"), args.get("body"), scripts)
+    # skills.write takes the scripts mapping in either shape models send.
+    r = skills.write(args.get("name"), args.get("description"), args.get("body"),
+                     args.get("scripts"), test=args.get("test"), when=args.get("when"))
+    _skill_used()
     what = "Saved the new skill" if r.created else "Updated the skill"
     out = f"{what} {r.name}."
     if r.scripts:
         out += f" Scripts: {', '.join(r.scripts)}."
     if r.backed_up:
         out += " The previous version is kept, so undo_skill can put it back."
-    return out + " It's in my skill list from my next turn."
+    out += " It's in my skill list from my next turn."
+    return out + (f" {r.test}" if r.test else "")
+
+
+def _tool_patch_skill(args: dict[str, Any]) -> str:
+    r = skills.patch(args.get("name"), args.get("file"), args.get("find"), args.get("replace"),
+                     test=args.get("test"))
+    _skill_used()
+    out = f"Changed {r.scripts[0] if r.scripts else skills.SKILL_FILE} in {r.name}; undo_skill puts it back."
+    return out + (f" {r.test}" if r.test else "")
 
 
 def _tool_undo_skill(args: dict[str, Any]) -> str:
-    swapped = skills.undo(args.get("name"))
-    return f"Put back the previous {', '.join(swapped)}. Calling undo_skill again would redo it."
+    restored = skills.undo(args.get("name"))
+    left = skills.history_count(args.get("name"))
+    return (f"Went back one version: put back {', '.join(restored)}. "
+            + (f"{left} earlier version{'s' if left != 1 else ''} left." if left
+               else "That was the oldest version I have."))
 
 
 def _tool_run_script(args: dict[str, Any]) -> str:
@@ -2520,6 +2599,7 @@ _HANDLERS = {
     "read_skill": _skills_safe(_tool_read_skill),
     "use_tools": _tool_use_tools,
     "write_skill": _skills_safe(_tool_write_skill),
+    "patch_skill": _skills_safe(_tool_patch_skill),
     "undo_skill": _skills_safe(_tool_undo_skill),
     "run_script": _skills_safe(_tool_run_script),
     "check_script": _skills_safe(_tool_check_script),

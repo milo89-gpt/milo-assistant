@@ -104,7 +104,7 @@ check lives in `llm.configured()`, called from `main()`.
 | `apps/milo-python/models.py` | The `/model` selector: curated aliases + Groq's live list, ranked resolution, `data/model` persistence. Imports only `llm` and `ui`. See [Model selection](#model-selection-model). |
 | `apps/milo-python/keys.py` | Typed input + the Space interrupt: one `msvcrt` polling thread, a line buffer, and the `submitted` / `interrupt` / `speaking` signals. Stdlib + `ui` only. See [Typed input](#typed-input). |
 | `apps/milo-python/ui.py` | Everything Milo prints. Glyph vocabulary, color, wrapping, the verbosity gate, and the output lock. Stdlib-only and imports nothing from the project, same rule as `counters.py`. See [Terminal output](#terminal-output). |
-| `apps/milo-python/skills.py` | Milo's skills: `Skills/<name>/SKILL.md` (+ `scripts/*.py`) on the desktop. `scan` / `prompt_block` / `read` / `write` / `undo` / `run_script`. Imports only `docs`, `ui`, `counters`. See [Skills](#skills). |
+| `apps/milo-python/skills.py` | Milo's skills: `Skills/<name>/SKILL.md` (+ `scripts/*.py`) on the desktop. `scan` / `prompt_block` / `read` / `write` / `patch` / `undo` / `run_script`, plus test-before-save, `.history` and `data/skill_stats.json`. Imports only `docs`, `ui`, `counters`. See [Skills](#skills). |
 | `apps/milo-python/web.py` | The safe fetch under `read_page`: `fetch_page(url)` returns a page's cleaned text or raises `Refused` with one plain sentence. Public web only (every resolved address checked, every redirect re-checked, the live socket checked too), 10 s, 2 MB, HTML and plain text. Stdlib + `requests`, imports nothing from the project. See [Web search](#web-search). |
 | `apps/milo-python/docs.py` | Milo's documents folder (desktop by default): `write_doc` / `list_files` / `read_doc` / `append_doc` / `make_folder` / `move_item` / `remove_folder`, plus the `resolve_in_dir` containment check. No overwrite, and nothing holding content is removed (only empty folders). |
 | `apps/milo-python/mail.py` | Gmail API wrapper: `send` (optionally as a threaded reply) / `fetch_recent` / `search`, auto-refreshing OAuth creds. |
@@ -692,7 +692,12 @@ markdown steps) and optionally `scripts/*.py`.
   `skills.prompt_block()` (header + `- name: description`, `(has a script)`
   flag) between `SYSTEM_PROMPT` and the clock line, so it stays in the cached
   prefix. Over `MAX_PROMPT_CHARS` it drops descriptions first, then names
-  (OpenClaw's order). Milo reads a body on demand with `read_skill`;
+  (OpenClaw's order). Only then is it reordered, most relevant first, by plain
+  word overlap between the friend's last message and each skill's `when:`
+  phrases (frontmatter, `when: "a; b"`; `write_skill` takes a `when` list and
+  keeps the old one when it's not given), so the skill that gets cut isn't the
+  one needed. Under the limit the order, and so the cached prefix, stays put.
+  Milo reads a body on demand with `read_skill`;
   `{baseDir}` in a body becomes `Skills/<name>`.
 - **Rescanned every turn**, which is the whole refresh mechanism: a skill
   written last turn, or edited in Notepad, is live on the next turn. No watcher,
@@ -708,9 +713,56 @@ markdown steps) and optionally `scripts/*.py`.
   gate is on *running* a script, below). It
   validates everything before writing — name `[a-z0-9-]{1,40}`, no path-like or
   trash-like names, a description, a body, `.py` scripts that `compile()` — so a bad
-  script never leaves a half-updated skill. Whatever it replaces is kept as
-  `<file>.prev`; `undo_skill` swaps them, so undoing twice redoes. A
-  frontmatter block the model writes itself is dropped and rebuilt.
+  script never leaves a half-updated skill. A frontmatter block the model
+  writes itself is dropped and rebuilt.
+- **`patch_skill(name, file, find, replace)`** changes one exact passage of
+  `SKILL.md` (the default) or one script: `find` must match exactly once
+  (two or more is refused with the count), the result is validated like a
+  write (description and body kept, `.py` compiles), and a patched script
+  loses its approval and is audited as `PATCH`. A `find` copied from
+  `read_skill`'s output (with `{baseDir}` resolved) still matches.
+- **History, not `.prev`.** Every write or patch first copies the files it
+  replaces into `Skills/<name>/.history/NNN-<file>` as one version; the last
+  `SKILL_HISTORY` (10) are kept. `undo_skill` puts the newest version back and
+  drops it, so each undo steps one further back (no redo: the old swap is
+  gone). A script that the change added is left in place. An old `.prev` is
+  moved in as the next version on first touch, so nobody loses that undo.
+- **Test before it counts.** `write_skill` and `patch_skill` take an optional
+  `test` (`script`, `args`, `expect`). It runs once through the job runner
+  (`start_job`, `stats=False`, `SKILL_TEST_MAX_S` 60) in a scratch copy of the
+  skill folder (`.history`, `.prev` and links left out), so a failing test
+  can't leave files in the real skill. Pass (exit 0 and the output contains
+  `expect`) and the skill is working; anything else and it's a **draft**,
+  `(draft)` in the list and in `read_skill`, and the result carries how it
+  ended, the error's line number and code when there's a traceback (or Bash's
+  `x.sh: line N`, Node's `x.js:N`), and the last `TEST_TAIL_LINES` (12) of
+  output. The test is saved in the stats, and a later write or patch that
+  changes a script runs it again. After `SKILL_FIX_TRIES` (3) failed tests in
+  a row the result says to stop and tell his friend what's wrong, and further
+  tests don't run until his friend speaks (`_friend_turn` resets the count).
+- **A test is a run, so it needs the same okay.** `loop._confirm_test` runs
+  before `write_skill` / `patch_skill` are dispatched: `skills.test_pending`
+  works out the bytes the test will run (the planned script, or the file as
+  it is) and asks "Should I test X from Y now?" through the same
+  `_ask_consent`. The okay (`okay_test`) holds that sha256 and is used by that
+  one test only, so it is never an okay to `run_script`; "always" puts that
+  hash on the allowlist once the test finds it written. A script that's
+  allowed and unchanged tests without asking; one the change writes is always
+  asked about, since the change drops its approval. No okay (`refuse_test`,
+  audited as `denied` / `no-answer`): the change is still saved, untested, as
+  a draft, and the call counts as failed so a resume doesn't re-ask at once.
+- **Stats** (`data/skill_stats.json`, one small file, never raises): per skill
+  `uses` (`read_skill`; `/skills show` doesn't count), `passes` / `fails`
+  (runs that ended, bumped by the job runner; a stop is neither, tests don't
+  count), `fail_streak`, `last_used`, `draft`, and the saved `test`.
+  `SKILL_FAIL_FLAG` (3) failed runs in a row show `(needs repair)` in the list
+  (flagged, not hidden); a pass clears it.
+- **The learn offer is code.** When a task closes (`set_task("")`, or
+  `clear_tasks` on a list task) with at least `tools.LEARN_MIN_STEPS` (6)
+  `note_progress` steps and no skill read or written for it, the closing
+  tool's result asks him to ask his friend, in one sentence, whether to save
+  it as a skill, listing the steps; he writes it only on a yes. Once per task.
+  A list task keeps the "a skill was used" mark in its entry.
 - **`run_script`** runs `Skills/<skill>/scripts/<script>` with the interpreter
   from `skills.INTERPRETERS` (`.py` → the venv python with `-E -s`, `.sh` →
   `bash`, `.js` → `node`; first candidate found wins, else
@@ -773,13 +825,14 @@ markdown steps) and optionally `scripts/*.py`.
   ("has changed since my friend okayed it"). Entries from before the hashes
   (a bare `true`) okayed no particular code, so they count as unapproved once:
   one warning line says why, and the next "always" stores a hash.
-  `write_skill` still drops a script's entry every time it writes that script,
+  `write_skill` and `patch_skill` still drop a script's entry every time they write that script,
   *before* writing, so a failed allowlist update writes nothing. `undo_skill`
-  drops it for every script it swaps. An unreadable allowlist counts as empty,
+  drops it for every script it puts back. An unreadable allowlist counts as empty,
   so he asks every time.
 - **Audit log**: `data/script_audit.log`, append-only, one tab-separated line
   per event: `timestamp, action, skill, script, result, exit code, pid, job`.
-  The actions are `CREATE` (every script `write_skill` writes) and `EXEC`
+  The actions are `CREATE` (every script `write_skill` writes), `PATCH`
+  (every script `patch_skill` changes) and `EXEC` (runs and tests)
   (results `success` / `failure` / `timeout` / `stopped` / `denied` /
   `no-answer`), written when the run ends. Fields that don't apply are `-`. It
   never raises.
@@ -789,7 +842,9 @@ running as the Windows user. It can read, write, or delete anything that user
 can and reach the network. The ceiling and `stop_script` end the process tree,
 but a child that escapes the tree (detached, or whose parent already exited) can
 outlive them.
-`.prev` undoes the skill's files, not what a script did. The okay is a yes to
+`undo_skill` puts back the skill's files, not what a script did, and a
+test's scratch copy protects only the skill folder (a test still gets
+`MILO_DOCS_DIR`). The okay is a yes to
 *run* the script, not a review of its code; "always" means every later run of
 that file until it's rewritten.
 
@@ -806,19 +861,27 @@ X" goes to `check_files` first.
 Both job tools are labelled in `TOOL_LABEL_TEXTS` ("Checking on my script.",
 "Stopping my script.").
 
-`/skills` lists them (with `script` / `prev` flags), `/skills show <name>`
-prints a body, `/skills undo <name>` swaps. `check_health`'s Activity line adds
+`/skills` lists them (with `script` / `prev` / `draft` / `needs repair`
+flags), `/skills stats` prints uses, passes, fails and last use,
+`/skills show <name>` prints a body, `/skills undo <name>` steps back one
+version. `check_health`'s Activity line adds
 skill script runs once there are any; `counters.SKILL_RUN_FAIL` is in
 `ERROR_KEYS`.
 
 Smoke: `_smoke_skills.py` (offline; redirects `docs.DOCS_DIR`,
-`skills.ALLOWLIST_FILE`, `skills.AUDIT_LOG`, and `skills.RUNS_DIR` to temp dirs
+`skills.ALLOWLIST_FILE`, `skills.AUDIT_LOG`, `skills.RUNS_DIR`, `skills.STATS_FILE`
+and `tools.TASKS_FILE` to temp dirs
 and asserts the real ones are untouched; runs real script subprocesses; asserts
 `GROQ_API_KEY` never reaches one; covers the approval gate and its hashes,
 re-approval on rewrite/undo/hand edit, the audit format, the interpreter map,
 the returned result, jobs (check, stop with a child process, the ceiling, the
-once-only finished note through `next_input`), and `_parse_consent`). The spoken/typed
-prompt itself is by-hand only.
+once-only finished note through `next_input`), and `_parse_consent`), then
+runs `_smoke_skill_builder.py` (also runnable on its own): test pass / fail /
+refused / no okay / okay bound to the bytes / timeout, the fix-try cap,
+`patch_skill`'s refusals, three patches then three undos back to the original
+bytes, the history limit and `.prev` migration, stats and `(needs repair)`,
+`when:` ordering, the learn offer, and `_confirm_test` through the tools. The
+spoken/typed prompt itself is by-hand only.
 
 ## Documents
 
