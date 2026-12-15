@@ -1,0 +1,361 @@
+"""Offline smoke for task rounds in loop._reply.
+
+Fakes the LLM stream, TTS, announcements, and tool dispatch, so there's no
+network, no audio, and no tool actually runs (set_task excepted - it only
+touches tools._task).
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import loop
+import tools
+import tempfile
+tools.TASKS_FILE = Path(tempfile.mkdtemp()) / "tasks.json"   # never the real list
+
+N, B = tools.MAX_TOOL_CALLS, loop.TASK_BATCHES
+
+
+def check(label: str, cond: bool, detail: object = "") -> None:
+    print(("  OK  " if cond else "  FAIL ") + label + (f"  -> {detail!r}" if detail and not cond else ""))
+    if not cond:
+        sys.exit(1)
+
+
+calls: list[dict] = []        # one per stream_chat call: messages + whether tools were offered
+dispatched: list[str] = []
+new_turns = [0]
+# script(call_index, tools_offered) -> (tool name, args) for a tool pass
+script = [lambda i, offered: ("check_time", {})]
+dispatch_result = ["ok"]
+on_dispatch = [lambda name: None]
+
+
+def fake_stream_chat(messages, tools=None, max_tokens=512):
+    i = len(calls)
+    calls.append({"messages": [dict(m) for m in messages], "tools": tools is not None})
+    step = script[0](i, True) if tools is not None else None
+    if step is not None:
+        name, args = step
+        yield {"type": "tool_call_delta", "index": 0, "id": f"c{i}", "name": name,
+               "arguments": json.dumps(args)}
+        yield {"type": "finish", "reason": "tool_calls"}
+    else:
+        yield {"type": "content", "text": "Round done."}
+        yield {"type": "finish", "reason": "stop"}
+
+
+def fake_speak(gen, spoken=None):
+    for t in gen:
+        if spoken is not None:
+            spoken.append(t)
+
+
+def fake_dispatch(name, args):
+    dispatched.append(name)
+    on_dispatch[0](name)
+    if name == "set_task":
+        return tools._tool_set_task(json.loads(args or "{}"))
+    return dispatch_result[0]
+
+
+def fake_new_turn():
+    new_turns[0] += 1
+
+
+loop.stream_chat = fake_stream_chat
+loop.speak_streaming = fake_speak
+stalls = [0]   # "Let me think..." plays as (stall, label); a label alone is one arg
+
+
+def fake_announce(*a):
+    if len(a) == 2:
+        stalls[0] += 1
+
+
+loop._play_announcements = fake_announce
+tools.dispatch = fake_dispatch
+loop.llm.new_turn = fake_new_turn
+
+
+def reset(task: str = "") -> None:
+    calls.clear()
+    dispatched.clear()
+    new_turns[0] = 0
+    loop._history.clear()
+    tools.set_task_text(task)
+    loop.keys.interrupt.clear()
+    loop._resumes, loop._resume_blocked = 0, False
+    script[0] = lambda i, offered: ("check_time", {})
+    dispatch_result[0] = "ok"
+    on_dispatch[0] = lambda name: None
+
+
+def text_calls() -> list[int]:
+    return [i for i, c in enumerate(calls) if not c["tools"]]
+
+
+print("== _next_batch ==")
+check("no task stops", not loop._next_batch(1, "", 5, 0))
+check("task with progress continues", loop._next_batch(1, "x", 5, 0))
+check("last round stops", not loop._next_batch(B, "x", 5, 0))
+check("all failed stops", not loop._next_batch(1, "x", 5, 5))
+
+print("== full run ==")
+reset("checking the time a lot")
+loop._reply("check the time twenty times")
+check("dispatches", len(dispatched) == B * N, len(dispatched))
+check("stream calls", len(calls) == B * (N + 1), len(calls))
+check("new_turn per round", new_turns[0] == B - 1, new_turns[0])
+check("one history pair", [m["role"] for m in loop._history] == ["user", "assistant"],
+      loop._history)
+check("all check-ins recorded", loop._history[1]["content"].count("Round done.") == B,
+      loop._history[1]["content"])
+
+print("== check-in nudge ==")
+tc = text_calls()
+check("first check-in nudged", calls[tc[0]]["messages"][-1]["content"] == loop.BATCH_CHECKIN_NUDGE)
+check("last round not nudged", calls[tc[-1]]["messages"][-1]["content"] != loop.BATCH_CHECKIN_NUDGE)
+
+print("== rebuilt list ==")
+r2 = calls[tc[0] + 1]["messages"]
+check("small list", len(r2) == 1 + 1 + 2, len(r2))   # system + transcript + note + nudge
+check("carries the log", "What I did so far" in r2[-2]["content"], r2[-2])
+check("ends with continue nudge", r2[-1]["content"] == loop.CONTINUE_NUDGE)
+
+print("== no task -> one round ==")
+reset()
+script[0] = lambda i, offered: ("set_task", {"task": ""}) if i == 0 else ("check_time", {})
+loop._reply("do a bunch of stuff")
+check("one round", len(calls) == N + 1 and new_turns[0] == 0, (len(calls), new_turns[0]))
+
+print("== a short job gets no task ==")
+reset()
+script[0] = lambda i, offered: ("check_time", {}) if i < 2 else None   # 2 calls, then "done"
+loop._reply("read the file and email it to me")
+check("no task seeded", tools.get_task() == "" and len(dispatched) == 2, (tools.get_task(), dispatched))
+check("nothing to resume", not loop._can_resume(tools.get_task(), 0, False))
+
+print("== a job out of steps is seeded, then cleared when it finishes ==")
+reset()
+script[0] = lambda i, offered: ("check_time", {}) if i < N + 2 else None   # into round 2, then "done"
+loop._reply("tidy the whole desktop")
+check("went on to round 2", new_turns[0] == 1, new_turns[0])
+check("seeded task cleared on finish", tools.get_task() == "" and loop._seeded_task == "",
+      (tools.get_task(), loop._seeded_task))
+
+print("== a seeded task survives the last round ==")
+reset()
+loop._reply("check the time forever")
+check("kept for resume", tools.get_task() == "check the time forever", tools.get_task())
+reset()
+
+print("== his own task stays until he clears it ==")
+reset("his own job")
+script[0] = lambda i, offered: ("check_time", {}) if i < 2 else None
+loop._reply("do it")
+check("still set", tools.get_task() == "his own job")
+reset()
+
+print("== cleared mid-run ==")
+reset("a job")
+round2_first = N + 1
+script[0] = lambda i, offered: (("set_task", {"task": ""}) if i == round2_first
+                                else ("check_time", {}))
+loop._reply("do the job")
+check("stops after round 2", len(calls) == 2 * (N + 1) and new_turns[0] == 1,
+      (len(calls), new_turns[0]))
+
+print("== all failing ==")
+reset("a doomed job")
+dispatch_result[0] = "Tool 'check_time' failed: boom"
+loop._reply("try it")
+check("one round", len(calls) == N + 1 and new_turns[0] == 0, (len(calls), new_turns[0]))
+
+print("== interrupt ==")
+reset("a job")
+on_dispatch[0] = lambda name: loop.keys.interrupt.set()
+loop._reply("go")
+check("stops at first dispatch", len(dispatched) == 1 and len(calls) == 1,
+      (len(dispatched), len(calls)))
+loop.keys.interrupt.clear()
+
+print("== clear words clear ==")
+for word in ("cleared", "Cleared.", "(cleared)", "done", "None", "task complete", ""):
+    tools.set_task_text("a job")
+    check(f"{word!r} clears", tools.set_task_text(word) == "" and tools.get_task() == "")
+check("a real task stays", tools.set_task_text("clearing out the desktop") == "clearing out the desktop")
+check("tool reply says cleared", tools._tool_set_task({"task": "cleared"}) == "Cleared. Nothing in progress.")
+
+print("== _can_resume ==")
+check("task resumes", loop._can_resume("x", 0, False))
+check("no task sleeps", not loop._can_resume("", 0, False))
+check("cap sleeps", not loop._can_resume("x", loop.MAX_RESUMES, False))
+check("blocked sleeps", not loop._can_resume("x", 0, True))
+
+# One tool call, then an answer: a short turn that leaves the task set.
+def one_call(i, offered):
+    return ("check_time", {}) if i % 2 == 0 else None
+
+print("== resume folds into the last reply ==")
+reset("a long job")
+script[0] = one_call
+stalls[0] = 0
+loop._friend_turn("start the long job")
+first = len(calls)
+loop._resume_task()
+check("resume nudge sent", calls[first]["messages"][-1]["content"] == loop.CONTINUE_NUDGE,
+      calls[first]["messages"][-1])
+check("still one history pair", [m["role"] for m in loop._history] == ["user", "assistant"],
+      loop._history)
+check("both replies kept", loop._history[1]["content"].count("Round done.") == 2,
+      loop._history[1]["content"])
+check("both trails kept", loop._history[1]["trail"].count("check_time") == 2,
+      loop._history[1].get("trail"))
+check("nudge never in history", all(loop.CONTINUE_NUDGE != m["content"] for m in loop._history))
+check("counted", loop._resumes == 1 and not loop._resume_blocked,
+      (loop._resumes, loop._resume_blocked))
+check("no stall phrase on resume", stalls[0] == 1, stalls[0])
+prior = calls[first]["messages"][-2]
+check("resume carries the run's steps", prior["role"] == "assistant"
+      and "What I did so far: check_time" in prior["content"], prior)
+
+print("== friend speaking resets the budget ==")
+loop._friend_turn("how's it going")
+check("reset", loop._resumes == 0)
+
+print("== resume with no progress stops resuming ==")
+reset("a long job")
+script[0] = lambda i, offered: None   # just talks
+loop._resume_task()
+check("blocked", loop._resume_blocked)
+
+print("== Space stops resuming ==")
+reset("a long job")
+on_dispatch[0] = lambda name: loop.keys.interrupt.set()
+loop._friend_turn("go")
+check("blocked after interrupt", loop._resume_blocked)
+
+print("== task list ==")
+reset()
+tools._tasks.clear()
+check("add in order", tools._tool_add_task({"tasks": ["first", "second", "third"]}).endswith("first"))
+check("first is current", tools.get_task() == "first")
+check("listed", tools.tasks_line() == "My task list: 1. first; 2. second; 3. third.", tools.tasks_line())
+check("set_task can't shadow the list", tools._tool_set_task({"task": "first"}).startswith("I'm on task 1")
+      and tools._task == "" and tools.get_task() == "first")
+tools.set_task_text("side job")   # loop code (mail restore) still can
+check("clearing set_task falls back to list", tools.set_task_text("") == "" and tools.get_task() == "first")
+tools.set_task_text("ad hoc")
+tools._tool_add_task({"tasks": []})
+check("empty add keeps set_task", tools.drop_task() == "ad hoc")
+tools._tasks_loaded = True
+check("empty set_task doesn't clear a list task", "clear_tasks with [1]" in tools._tool_set_task({"task": ""})
+      and tools.get_task() == "first")
+check("empty clear_tasks clears nothing", tools._tool_clear_tasks({"numbers": []}).startswith("Say which")
+      and len(tools._tasks) == 3)
+check("out-of-range clears nothing", tools._tool_clear_tasks({"numbers": [7]}).startswith("Say which"))
+check("clear_tasks by number finishes it", tools._tool_clear_tasks({"numbers": [1]}) == "Cleared 1. 2 left."
+      and tools.get_task() == "second")
+check("saved", [t["text"] for t in __import__("json").loads(tools.TASKS_FILE.read_text())] == ["second", "third"])
+tools._tasks_loaded = False
+check("reloads from disk", tools.get_task() == "second")
+check("can't block by hand", "block_task" not in tools._HANDLERS)
+
+print("== stuck resumes block a task ==")
+script[0] = lambda i, offered: None   # just talks: no progress
+for n in range(1, tools.TASK_MAX_FAILS + 1):
+    loop._resumes, loop._resume_blocked = 0, False
+    loop._resume_task()
+    if n < tools.TASK_MAX_FAILS:
+        check(f"strike {n} keeps him working, not blocked",
+              not loop._resume_blocked and loop._resumes == 0
+              and tools.get_task() == "second" and tools._tasks[0]["fails"] == n)
+check("blocked on the last strike", tools._tasks[0]["blocked"])
+check("moves on to the next", tools.get_task() == "third" and not loop._resume_blocked
+      and loop._resumes == 0)
+check("blocked shows in the list", "1. second (blocked)" in tools.tasks_line(), tools.tasks_line())
+check("unblock", tools._tool_unblock_task({"number": 1}) == "Unblocked: second")
+check("unblocked is current again", tools.get_task() == "second" and tools._tasks[0]["fails"] == 0)
+check("unblock a non-blocked", "isn't blocked" in tools._tool_unblock_task({"number": 2}))
+check("unblock out of range", tools._tool_unblock_task({"number": 9}).startswith("No task"))
+
+print("== interrupted resume isn't a strike ==")
+loop._resumes, loop._resume_blocked = 0, False
+on_dispatch[0] = lambda name: loop.keys.interrupt.set()
+script[0] = lambda i, offered: ("check_time", {})
+loop._resume_task()
+check("no strike", tools._tasks[0]["fails"] == 0)
+on_dispatch[0] = lambda name: None
+loop.keys.interrupt.clear()
+
+print("== a set_task task isn't struck, and still stops ==")
+tools._tasks_loaded = True
+tools.set_task_text("ad hoc job")   # shadows the list, as the mail turn's does
+script[0] = lambda i, offered: None
+loop._resumes, loop._resume_blocked = 0, False
+loop._resume_task()
+check("no strike on the list", all(t["fails"] == 0 for t in tools._tasks) and loop._resume_blocked)
+tools.set_task_text("")
+check("add_task replaces a set_task task", tools.set_task_text("ad hoc") and
+      tools._tool_add_task({"tasks": ["fourth"]}) and tools._task == "" and tools.get_task() == "second")
+tools._tasks.pop()
+
+print("== mail turn hides the list ==")
+tools.pause_list(True)
+check("hidden", tools.get_task() == "" and tools.tasks_line() != "")
+check("set_task works as before", tools._tool_set_task({"task": "reply to Will"}) == "Noted: reply to Will")
+check("clearing doesn't touch the list", tools.set_task_text("") == "" and len(tools._tasks) == 2)
+tools.pause_list(False)
+check("back", tools.get_task() == "second")
+
+print("== clear_tasks ==")
+check("by number", tools._tool_clear_tasks({"numbers": [2]}) == "Cleared 1. 1 left.")
+check("last one", tools._tool_clear_tasks({"numbers": [1]}) == "Cleared 1. 0 left." and tools.get_task() == "")
+
+print("== sleep keeps the list ==")
+tools._tool_add_task({"tasks": ["keep me"]})
+tools.set_task_text("ad hoc")
+loop._history.clear()
+loop._on_sleep_or_exit()
+check("set_task dropped, list kept", tools._task == "" and tools.get_task() == "keep me")
+tools._tasks.clear()
+
+print("== progress notes ==")
+check("no task, nothing noted", tools._tool_note_progress({"step": "x"}).startswith("No task"))
+tools._tool_add_task({"tasks": ["email three people", "tidy desktop"]})
+check("empty step refused", tools._tool_note_progress({"step": " "}).startswith("Nothing noted"))
+check("noted on the list task", "1 step done" in tools._tool_note_progress({"step": "sent to Ann"}))
+tools._tool_note_progress({"step": "sent to Ann"})   # a repeat isn't stored twice
+tools._tool_note_progress({"step": "sent to Bob"})
+check("shown in the prompt", tools.progress_line() == "Done so far: sent to Ann; sent to Bob."
+      and "Done so far: sent to Ann; sent to Bob." in loop._system_message(), tools.progress_line())
+tools._tasks_loaded = False
+check("saved with the list", tools.progress_line() == "Done so far: sent to Ann; sent to Bob.")
+tools._tool_clear_tasks({"numbers": [1]})
+check("next task starts clean", tools.get_task() == "tidy desktop" and tools.progress_line() == "")
+tools._tasks.clear()
+tools.set_task_text("a job")
+tools._tool_note_progress({"step": "made folder"})
+check("set_task task notes", tools.progress_line() == "Done so far: made folder.")
+prev = tools.drop_task()   # the mail turn
+tools.set_task_text(prev)
+check("mail restore keeps notes", tools.progress_line() == "Done so far: made folder.")
+for i in range(tools.MAX_NOTES + 5):
+    tools._tool_note_progress({"step": f"s{i}"})
+check("capped, newest kept", len(tools._set_notes["a job"]) == tools.MAX_NOTES
+      and tools._set_notes["a job"][-1] == f"s{tools.MAX_NOTES + 4}")
+tools.set_task_text("")
+check("clearing drops notes", "a job" not in tools._set_notes)
+tools.set_task_text("a job")
+check("same task again starts clean", tools.progress_line() == "")
+tools._tool_note_progress({"step": "y"})
+loop._on_sleep_or_exit()
+check("sleep forgets", tools._set_notes == {})
+
+reset()
+print("all OK")

@@ -1,0 +1,27 @@
+# Secrets — never commit these
+client_secret_*.json
+token.json
+.env
+sk-*
+.claude/settings.local.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Large / vendored / local-only
+models/
+apps/llama.cpp/
+apps/whisper.cpp/
+apps/python312/
+logs/
+audio/
+*.lnk
+
+# Milo's runtime data (memories, contacts, meetings, tasks, logs)
+data/
+
+# Stray backups
+*.broken-patch
+*.stub-*

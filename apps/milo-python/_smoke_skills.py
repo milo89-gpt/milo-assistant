@@ -1,0 +1,312 @@
+"""Offline smoke for skills.py and the skill tools.
+
+Redirects docs.DOCS_DIR to a temp dir and asserts the real desktop's Skills
+folder is untouched. Runs real subprocesses for run_script (the venv python),
+but no network, no LLM, no audio.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import counters
+import docs
+import loop
+import skills
+import tools
+
+REAL_SKILLS = docs.DOCS_DIR.expanduser() / skills.SKILLS_REL
+
+
+def check(label: str, cond: bool, detail: object = "") -> None:
+    print(("  OK  " if cond else "  FAIL ") + label + (f"  -> {detail!r}" if detail and not cond else ""))
+    if not cond:
+        sys.exit(1)
+
+
+def _snapshot(p: Path) -> list[tuple[str, int]]:
+    if not p.exists():
+        return []
+    return sorted((str(f.relative_to(p)), f.stat().st_mtime_ns) for f in p.rglob("*"))
+
+
+def _put(rel: str, text: str) -> None:
+    f = docs.DOCS_DIR / rel
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(text, encoding="utf-8")
+
+
+def test_parse() -> None:
+    print("== parse ==")
+    meta, body = skills.parse('---\nname: x\ndescription: "Does a thing"\nmetadata:\n  a: 1\n---\n\n# Steps\n1. go')
+    check("frontmatter keys", meta == {"name": "x", "description": "Does a thing", "metadata": ""}, meta)
+    check("body after fence", body == "# Steps\n1. go", body)
+    check("no frontmatter -> all body", skills.parse("just text") == ({}, "just text"))
+    check("unclosed fence -> all body", skills.parse("---\nname: x\nbody")[0] == {})
+    m2, _ = skills.parse(skills.render("n", 'say "hi"\nnow', "steps"))
+    check("render round-trips", m2.get("description") == "say 'hi' now", m2)
+
+
+def test_scan_and_prompt() -> None:
+    print("== scan + prompt ==")
+    check("no folder -> no skills", skills.scan() == [] and skills.prompt_block() == "")
+    _put("Skills/zeta/SKILL.md", "---\ndescription: last one\n---\nsteps")
+    _put("Skills/alpha/SKILL.md", "---\nname: ignored\ndescription: first one\n---\nsteps")
+    _put("Skills/alpha/scripts/a.py", "print('a')")
+    _put("Skills/nodesc/SKILL.md", "---\nname: nodesc\n---\nsteps")
+    _put("Skills/empty-folder/readme.txt", "not a skill")
+    found = skills.scan()
+    check("sorted, folder name wins, no-desc + non-skill skipped",
+          [s.name for s in found] == ["alpha", "zeta"], [s.name for s in found])
+    check("scripts detected", found[0].scripts == ("a.py",))
+    block = skills.prompt_block()
+    check("block lists both", "- alpha: first one (has a script)" in block
+          and "- zeta: last one" in block, block)
+    check("block names read_skill", "read_skill" in block)
+
+    old = skills.MAX_PROMPT_CHARS
+    try:
+        skills.MAX_PROMPT_CHARS = len(skills.PROMPT_HEADER) + 40
+        small = skills.prompt_block()
+        check("overflow drops descriptions first", "alpha" in small and "first one" not in small, small)
+        skills.MAX_PROMPT_CHARS = len(skills.PROMPT_HEADER) + 35
+        tiny = skills.prompt_block()
+        check("then drops names, says how many", "more, too many" in tiny, tiny)
+    finally:
+        skills.MAX_PROMPT_CHARS = old
+    check("system message carries the block", block in loop._system_message())
+
+
+def test_read() -> None:
+    print("== read ==")
+    _put("Skills/wc/SKILL.md", "---\ndescription: count\n---\nRun {baseDir}/scripts/count.py")
+    _put("Skills/wc/scripts/count.py", "print(1)")
+    text = skills.read("wc")
+    check("{baseDir} resolved", "Run Skills/wc/scripts/count.py" in text, text)
+    check("scripts listed", "count.py" in text.splitlines()[-1], text)
+    check("case-insensitive name", skills.find("WC").name == "wc")
+    check("partial name", skills.find("alp").name == "alpha")
+    try:
+        skills.read("nope")
+        check("missing skill raises", False)
+    except skills.SkillsError as e:
+        check("missing skill lists what I have", "alpha" in str(e), str(e))
+
+
+def test_write_undo() -> None:
+    print("== write + undo ==")
+    r = skills.write("Coin Flip", "Flip a coin", "1. run flip.py", {"flip": "import random\nprint(random.choice(['heads','tails']))"})
+    check("name cleaned, created", r.name == "coin-flip" and r.created and r.scripts == ("flip.py",), r)
+    f = docs.DOCS_DIR / "Skills/coin-flip/SKILL.md"
+    meta, body = skills.parse(f.read_text(encoding="utf-8"))
+    check("frontmatter synthesized", meta == {"name": "coin-flip", "description": "Flip a coin"}, meta)
+
+    r2 = skills.write("coin-flip", "Flip a coin, v2", "---\nname: x\ndescription: y\n---\n2. new steps",
+                      {"flip.py": "print('heads')"})
+    check("replace backs up both", set(r2.backed_up) == {"SKILL.md", "scripts/flip.py"}, r2)
+    check("model's own frontmatter dropped", "name: x" not in f.read_text(encoding="utf-8"))
+    check("has_prev flagged", skills.find("coin-flip").has_prev)
+
+    swapped = skills.undo("coin-flip")
+    check("undo restores v1", "1. run flip.py" in f.read_text(encoding="utf-8")
+          and "random" in (f.parent / "scripts/flip.py").read_text(), swapped)
+    skills.undo("coin-flip")
+    check("second undo redoes", "2. new steps" in f.read_text(encoding="utf-8"))
+
+    for bad, why in ((("../x", "d", "b"), "traversal"), (("Trash", "d", "b"), "trash"),
+                     (("ok", "", "b"), "no description"), (("ok", "d", ""), "no body"),
+                     (("ok", "d", "b", {"s.py": "def ("}), "syntax error")):
+        try:
+            skills.write(*bad)
+            check(f"refuses {why}", False)
+        except skills.SkillsError as e:
+            check(f"refuses {why}", True, str(e))
+    check("syntax error wrote nothing", not (docs.DOCS_DIR / "Skills/ok").exists())
+    try:
+        skills.undo("alpha")
+        check("undo with no .prev refuses", False)
+    except skills.SkillsError:
+        check("undo with no .prev refuses", True)
+
+
+def test_approval() -> None:
+    print("== approval + audit ==")
+    skills.write("gate", "gate probe", "steps", {"hi": "print('hi')"})
+    key = "Skills/gate/scripts/hi.py"
+    check("new script needs an okay", skills.pending_approval("gate", "hi") == (key, "gate", "hi.py"))
+    try:
+        skills.run_script("gate", "hi")
+        check("unapproved run refuses", False)
+    except skills.SkillsError as e:
+        check("unapproved run refuses", "okay" in str(e), str(e))
+    check("missing script: nothing to ask", skills.pending_approval("gate", "nope") is None)
+
+    skills.approve(key)
+    check("one-time yes: no second ask", skills.pending_approval("gate", "hi.py") is None)
+    check("one-time yes runs", skills.run_script("gate", "hi") == "hi")
+    check("one-time yes is used up", skills.pending_approval("gate", "hi") is not None)
+
+    skills.approve(key, always=True)
+    check("always persisted", json.loads(skills.ALLOWLIST_FILE.read_text())[key] is True)
+    skills.run_script("gate", "hi")
+    check("always keeps working", skills.run_script("gate", "hi") == "hi")
+
+    skills.write("gate", "gate probe", "steps", {"hi.py": "print('changed')"})
+    check("rewrite drops the always", key not in json.loads(skills.ALLOWLIST_FILE.read_text()))
+    check("rewrite asks again", skills.pending_approval("gate", "hi") is not None)
+    skills.approve(key, always=True)
+    skills.undo("gate")
+    check("undo drops the always too", not skills.is_allowed(key))
+
+    skills.ALLOWLIST_FILE.write_text("{not json", encoding="utf-8")
+    check("corrupt allowlist fails closed", skills.pending_approval("gate", "hi") is not None)
+    skills.ALLOWLIST_FILE.unlink()
+
+    lines = [ln.split("\t") for ln in skills.AUDIT_LOG.read_text(encoding="utf-8").splitlines()]
+    check("audit lines have 7 fields", lines and all(len(f) == 7 for f in lines), lines[:2])
+    check("CREATE logged", any(f[1:5] == ["CREATE", "gate", "hi.py", "success"] for f in lines))
+    check("denied EXEC logged", any(f[1] == "EXEC" and f[4] == "denied" for f in lines))
+    ok = [f for f in lines if f[1] == "EXEC" and f[4] == "success"]
+    check("success EXEC has exit code and pid", ok and ok[0][5] == "0" and ok[0][6].isdigit(), ok[:1])
+
+
+def test_interpreters() -> None:
+    print("== interpreter map ==")
+    r = skills.write("multi", "runtimes", "steps", {
+        "a.sh": "echo hi\r\nexit 0\r\n", "b.js": "console.log('hi')", "c": "print('c')"})
+    check("suffixes kept, bare name is Python", set(r.scripts) == {"a.sh", "b.js", "c.py"}, r.scripts)
+    check("scan lists every runtime", skills.find("multi").scripts == ("a.sh", "b.js", "c.py"))
+    check("sh written with LF only", b"\r" not in (docs.DOCS_DIR / "Skills/multi/scripts/a.sh").read_bytes())
+    check("bad js isn't syntax-checked", skills.write("multi", "runtimes", "steps", {"b.js": "{{{"}).scripts == ("b.js",))
+    for bad in ("notes.txt", "x.ps1"):
+        try:
+            skills.write("multi", "runtimes", "steps", {bad: "x"})
+            check(f"refuses {bad}", False)
+        except skills.SkillsError as e:
+            check(f"refuses {bad}", ".py" in str(e), str(e))
+    check("stem finds the suffix", skills.pending_approval("multi", "a").script == "a.sh")
+    real = skills.INTERPRETERS[".sh"]
+    skills.INTERPRETERS[".sh"] = ("Bash", (("no-such-bash-here",),))
+    try:
+        skills.approve("Skills/multi/scripts/a.sh")
+        skills.run_script("multi", "a.sh")
+        check("missing interpreter reported", False)
+    except skills.SkillsError as e:
+        check("missing interpreter reported", str(e) == "Bash not found - cannot run a.sh", str(e))
+    finally:
+        skills.INTERPRETERS[".sh"] = real
+    try:
+        skills._interpreter("a.sh", skills._script_env())
+    except skills.SkillsError:
+        print("  --  no bash on this machine; skipping the real .sh run")
+    else:
+        skills.write("multi", "runtimes", "steps",
+                     {"a.sh": 'echo "hi $1"\nls >/dev/null && echo coreutils-ok\n'})
+        skills.approve("Skills/multi/scripts/a.sh")
+        out = skills.run_script("multi", "a", ["there"])
+        check("real bash run (with coreutils)", out == "hi there\ncoreutils-ok", out)
+    try:
+        skills._interpreter("b.js", skills._script_env())
+    except skills.SkillsError:
+        print("  --  no node on this machine; skipping the real .js run")
+    else:
+        skills.write("multi", "runtimes", "steps",
+                     {"b.js": "console.log('hi ' + process.argv[2], 'GROQ_API_KEY' in process.env)"})
+        skills.approve("Skills/multi/scripts/b.js")
+        out = skills.run_script("multi", "b", ["there"])
+        check("real node run, no api keys", out == "hi there false", out)
+
+
+def test_consent() -> None:
+    print("== consent words ==")
+    for text, want in (("Yes.", "yes"), ("yeah go ahead", "yes"), ("Milo, sure", "yes"),
+                       ("y", "yes"), ("No.", "no"), ("no, don't run it", "no"),
+                       ("I don't know", "no"), ("n", "no"), ("always", "always"),
+                       ("yes, always", "always"), ("a", "always"), ("every time", "always"),
+                       ("not always", "no"), ("what?", None), ("", None), (None, None)):
+        check(f"{text!r} -> {want}", loop._parse_consent(text) == want, loop._parse_consent(text))
+    check("allowed script isn't asked about", loop._confirm_script('{"skill": "hello", "script": "hi"}') is None)
+    check("bad json isn't asked about", loop._confirm_script("{oops") is None)
+
+
+def test_run_script() -> None:
+    print("== run_script ==")
+    os.environ["GROQ_API_KEY"] = os.environ.get("GROQ_API_KEY") or "smoke-secret"
+    skills.write("probe", "test probe", "steps", {
+        "env.py": "import os, sys\nprint('key' if 'GROQ_API_KEY' in os.environ else 'clean', sys.argv[1:])\n"
+                  "print(os.environ.get('MILO_DOCS_DIR'))",
+        "boom.py": "raise SystemExit('bad thing')",
+        "loud.py": "print('x' * 10000)",
+        "slow.py": "import time\ntime.sleep(60)",
+    })
+    for n in ("env", "boom", "loud", "slow"):
+        skills.approve(f"Skills/probe/scripts/{n}.py", always=True)
+    runs = counters.get(counters.SKILL_RUNS)
+    out = skills.run_script("probe", "env", ["a b", "c"])
+    check("api keys don't reach scripts", out.startswith("clean"), out)
+    check("argv passed as a list", "['a b', 'c']" in out, out)
+    check("MILO_DOCS_DIR points at the redirect", str(docs.DOCS_DIR) in out, out)
+    check("runs counted", counters.get(counters.SKILL_RUNS) == runs + 1)
+    out = skills.run_script("probe", "boom.py")
+    check("nonzero exit reported", "exit code 1" in out and "bad thing" in out, out)
+    check("output capped", len(skills.run_script("probe", "loud")) < skills.MAX_SCRIPT_OUTPUT + 40)
+    old = skills.SCRIPT_TIMEOUT_S
+    skills.SCRIPT_TIMEOUT_S = 2
+    try:
+        out = skills.run_script("probe", "slow")
+    finally:
+        skills.SCRIPT_TIMEOUT_S = old
+    check("timeout stops it", "stopped it" in out, out)
+    try:
+        skills.run_script("probe", "missing")
+        check("missing script refuses", False)
+    except skills.SkillsError as e:
+        check("missing script lists what it has", "env.py" in str(e), str(e))
+
+
+def test_tools_and_budget() -> None:
+    print("== tools + budget ==")
+    out = tools.dispatch("write_skill", {"name": "hello", "description": "say hi",
+                                         "body": "1. say hi", "scripts": [{"name": "hi.py", "source": "print('hi')"}]})
+    check("write_skill via dispatch (list-shaped scripts)", "Saved the new skill hello" in out, out)
+    check("read_skill via dispatch", "say hi" in tools.dispatch("read_skill", {"name": "hello"}))
+    check("unapproved run_script via dispatch is a sentence",
+          "okay" in tools.dispatch("run_script", {"skill": "hello", "script": "hi.py"}))
+    skills.approve("Skills/hello/scripts/hi.py", always=True)
+    check("run_script via dispatch", tools.dispatch("run_script", {"skill": "hello", "script": "hi.py"}) == "hi")
+    check("errors become a sentence", tools.dispatch("read_skill", {"name": "zzz"}).startswith("I couldn't do that"))
+    check("read_skill-only is free", not loop._spends_budget(["read_skill"], 0))
+    check("free reads are bounded", loop._spends_budget(["read_skill"], loop.FREE_SKILL_READS))
+    check("mixed iteration spends", loop._spends_budget(["read_skill", "check_time"], 0))
+    check("empty spends", loop._spends_budget([], 0))
+
+
+if __name__ == "__main__":
+    before = _snapshot(REAL_SKILLS)
+    real = (docs.DOCS_DIR, skills.ALLOWLIST_FILE, skills.AUDIT_LOG)
+    real_data = [p.stat().st_mtime_ns if p.exists() else None for p in real[1:]]
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as data:
+        docs.DOCS_DIR = Path(d)
+        skills.ALLOWLIST_FILE = Path(data) / "script_allowlist.json"
+        skills.AUDIT_LOG = Path(data) / "script_audit.log"
+        try:
+            test_parse()
+            test_scan_and_prompt()
+            test_read()
+            test_write_undo()
+            test_approval()
+            test_interpreters()
+            test_run_script()
+            test_tools_and_budget()
+            test_consent()
+        finally:
+            docs.DOCS_DIR, skills.ALLOWLIST_FILE, skills.AUDIT_LOG = real
+    check("real desktop Skills folder untouched", _snapshot(REAL_SKILLS) == before)
+    check("real allowlist and audit log untouched",
+          [p.stat().st_mtime_ns if p.exists() else None for p in real[1:]] == real_data)
+    print("\n[smoke] all skills checks passed")

@@ -1,0 +1,10 @@
+https://github.com/KittenML/KittenTTS/releases/download/0.8.1/kittentts-0.8.1-py3-none-any.whl
+sounddevice
+soundfile
+numpy
+silero-vad
+chromadb
+google-api-python-client
+google-auth-oauthlib
+google-auth-httplib2
+psutil
