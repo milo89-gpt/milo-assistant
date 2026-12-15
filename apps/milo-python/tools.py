@@ -48,6 +48,7 @@ import contextlib
 import functools
 import json
 import os
+import re
 import sqlite3
 import uuid
 from collections.abc import Callable
@@ -127,6 +128,15 @@ MAX_NOTES = 25
 # unblocks it. A finished task is marked done in the store, not deleted.
 TASK_MAX_FAILS = 3
 MAX_TASKS = 30
+
+# A plan (plan_task): a task's ordered steps, written before a long job. The
+# prompt shows only the count and the next step. A step that fails this many
+# times while it's next gets "change the plan or ask" instead of a third try.
+PLAN_MAX_STEPS = 12
+STEP_MAX_FAILS = 2
+_STOP_WORDS = frozenset({"a", "an", "the", "to", "of", "and", "for", "in", "on", "at", "my",
+                         "i", "it", "is", "with", "from", "by", "into", "all", "his", "her",
+                         "them", "they", "this", "that", "these", "those", "me", "up"})
 
 # Who a new task is for: his friend, by default. A mail turn makes it the
 # sender, a resume turn makes it Milo's own.
@@ -278,14 +288,117 @@ def fail_task(text: str) -> bool:
         return False
 
 
+def _planned(t: dict) -> list[dict]:
+    """A task's plan steps, in order. A step's number is its place here, from 1."""
+    return [s for s in t["steps"] if s.get("planned")]
+
+
+def _next_step(t: dict) -> tuple[int, dict] | None:
+    """(number, step) of the first plan step not ticked yet."""
+    return next(((i, s) for i, s in enumerate(_planned(t), 1) if not s["done"]), None)
+
+
+def plan_line(t: dict | None = None) -> str:
+    """"Plan: 2 of 6 done. Next: step 3, find the October invoices." Not the list."""
+    t = t if t is not None else _current()
+    plan = _planned(t) if t else []
+    if not plan:
+        return ""
+    done = sum(1 for s in plan if s["done"])
+    nxt = _next_step(t)
+    if nxt is None:
+        return f"Plan: all {len(plan)} steps done."
+    return f"Plan: {done} of {len(plan)} done. Next: step {nxt[0]}, {nxt[1]['text']}."
+
+
 def progress_line() -> str:
-    """The current task's done condition and finished steps for the system prompt."""
+    """The current task's done condition, plan and finished steps for the system
+    prompt. With a plan, its ticked steps are in the count; "Done so far" is
+    then only what was done outside the plan."""
     cur = _current()
     if not cur:
         return ""
+    notes = [s["text"] for s in cur["steps"] if s["done"] and not s.get("planned")]
     parts = [f"Done when: {cur['done_when']}." if cur["done_when"] else "",
-             "Done so far: " + "; ".join(cur["done"]) + "." if cur["done"] else ""]
+             plan_line(cur),
+             "Done so far: " + "; ".join(notes) + "." if notes else ""]
     return " ".join(p for p in parts if p)
+
+
+def plan_nudge_due() -> bool:
+    """True once per task, while it has no plan: the round boundary asks for
+    one. Marks it, so a later round or resume turn doesn't ask again."""
+    cur = _current()
+    if cur is None or _planned(cur):
+        return False
+    key = f"plan_nudged:{cur['id']}"
+    try:
+        if tasks.get_meta(key):
+            return False
+        tasks.set_meta(key, "1")
+    except (sqlite3.Error, OSError):
+        return False
+    return True
+
+
+def plan_count() -> str:
+    """"2 of 6 steps done" for the check-in between rounds, or ""."""
+    cur = _current()
+    plan = _planned(cur) if cur else []
+    return f"{sum(1 for s in plan if s['done'])} of {len(plan)} steps done" if plan else ""
+
+
+def step_failed() -> str:
+    """A tool call failed: count it against the current task's next plan step.
+    Returns the warning once that step has failed STEP_MAX_FAILS times."""
+    cur = _current()
+    nxt = _next_step(cur) if cur else None
+    if nxt is None:
+        return ""
+    try:
+        fails = tasks.step_failed(cur["id"], nxt[1]["n"])
+    except (sqlite3.Error, OSError):   # called from the loop, not dispatch
+        return ""
+    return _stuck_text(nxt[0], fails)
+
+
+def _stuck_text(number: int, fails: int) -> str:
+    if fails < STEP_MAX_FAILS:
+        return ""
+    return (f"(Step {number} of my plan has failed {fails} times. I don't try it again the "
+            "same way: I change the plan with plan_task, or ask my friend.)")
+
+
+def stuck_line() -> str:
+    """The warning for the current task's next step, if it has failed twice."""
+    cur = _current()
+    nxt = _next_step(cur) if cur else None
+    return _stuck_text(nxt[0], nxt[1]["fails"]) if nxt else ""
+
+
+def tasks_report() -> str:
+    """Everything on the list, with each plan, for /tasks. Printed, never spoken."""
+    listed = _load_tasks()
+    if not listed:
+        return "No tasks."
+    cur = _current()
+    lines = []
+    for i, t in enumerate(listed, 1):
+        state = ("current" if cur and t["id"] == cur["id"] else
+                 "blocked" if t["blocked"] else t["status"])
+        lines.append(f"{i}. {t['text']}  [{state}]")
+        if t["done_when"]:
+            lines.append(f"     done when: {t['done_when']}")
+        for j, s in enumerate(_planned(t), 1):
+            mark = "x" if s["done"] else " "
+            fails = f"  (failed {s['fails']}x)" if s["fails"] and not s["done"] else ""
+            lines.append(f"     [{mark}] {j}. {s['text']}{fails}")
+        notes = [s["text"] for s in t["steps"] if s["done"] and not s.get("planned")]
+        if notes:
+            lines.append("     done: " + "; ".join(notes))
+        if t["blocked"] and t["blocked_reason"]:
+            lines.append(f"     blocked by: {t['blocked_reason']}")
+    return "\n".join(lines)
 
 
 def tasks_line() -> str:
@@ -368,8 +481,14 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "turn run several rounds of steps.",
         {"task": _s("One short line, e.g. \"tidying the desktop into folders\"."),
          "done_when": _s("Optional: how you'll know it's done."),
-         "result": _s("When clearing: what came of it, one line.")},
+         "result": _s("When clearing: what came of it, one line."),
+         "why": _s("When clearing with plan steps not ticked: why it's done anyway.")},
         ["task"]),
+    _fn("plan_task",
+        "Write the plan for your current task when it's a job of more than a few steps: "
+        "the steps in order, then work through them. Call again to change the plan when a "
+        "step fails; steps already done are kept.",
+        {"steps": _a("One short line each, in order.")}, ["steps"]),
     _fn("add_task",
         "Add tasks to the end of your task list, in order. The first one that isn't "
         "blocked is what you're working on; finish it with clear_tasks and its number.",
@@ -378,12 +497,13 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     _fn("clear_tasks",
         "Remove finished or unwanted tasks from your task list. Say which: give their numbers.",
         {"numbers": _a("Task numbers from the list.", {"type": "integer"}),
-         "result": _s("What came of it, one line (needed to clear).")}, ["numbers"]),
+         "result": _s("What came of it, one line (needed to clear)."),
+         "why": _s("If plan steps aren't ticked: why it's done anyway.")}, ["numbers"]),
     _fn("note_progress",
         "Record one finished step of your current task, right after it succeeds (sent X, "
         "made folder Y). Your steps show as 'Done so far'; check them before acting and "
-        "never repeat one.",
-        {"step": _s("What got done, one short line.")}, ["step"]),
+        "never repeat one. With a plan, it ticks the matching step.",
+        {"step": _s("What got done, one short line, or the plan step's number.")}, ["step"]),
     _fn("unblock_task",
         "Unblock a blocked task by number so you pick it up again.",
         {"number": _i("Task number from the list.")}, ["number"]),
@@ -673,6 +793,45 @@ def _tool_clear_tasks(args: dict[str, Any]) -> str:
     return " ".join([f"Cleared {cleared}. {before - cleared} left.", *refused])
 
 
+def _words(text: str) -> set[str]:
+    """Words worth matching on: lower case, no small words, a plural's s off."""
+    out = set()
+    for w in re.findall(r"[a-z0-9]+", text.lower()):
+        if w not in _STOP_WORDS:
+            out.add(w[:-1] if len(w) > 3 and w.endswith("s") else w)
+    return out
+
+
+def _same_word(a: str, b: str) -> bool:
+    """Equal, or one starts the other (total / totalled, invoice / invoiced)."""
+    return a == b or (min(len(a), len(b)) >= 4 and (a.startswith(b) or b.startswith(a)))
+
+
+def _match_step(t: dict, step: str) -> int | None:
+    """Which plan step `step` ticks, by number ("2", "step 2") or by sharing most
+    of a step's words. Prefers steps not ticked; on a tie, the earliest, since he
+    works in order. None when nothing matches well enough (it's kept as a note),
+    0 for a step number the plan doesn't have."""
+    plan = _planned(t)
+    m = re.fullmatch(r"(?:step\s*)?#?(\d+)\.?", step.strip().lower()) \
+        or re.match(r"step\s*#?(\d+)\b", step.strip().lower())
+    if m:
+        k = int(m.group(1))
+        return k if 1 <= k <= len(plan) else 0     # 0: a number that isn't a step
+    said = _words(step)
+    best, best_score = None, 0.0
+    for k, s in enumerate(plan, 1):
+        if s["done"]:
+            continue
+        mine = _words(s["text"])
+        if not mine:
+            continue
+        score = sum(1 for w in mine if any(_same_word(w, x) for x in said)) / len(mine)
+        if score > 0.5 and score > best_score:
+            best, best_score = k, score
+    return best
+
+
 def _tool_note_progress(args: dict[str, Any]) -> str:
     global _last_error
     step = _line(args.get("step"))
@@ -681,11 +840,43 @@ def _tool_note_progress(args: dict[str, Any]) -> str:
     cur = _current()
     if cur is None:
         return "No task in progress, so there's nothing to note it against."
-    notes = tasks.add_done_step(cur["id"], step, MAX_NOTES)
     if cur["status"] == "open":
         tasks.update(cur["id"], status="working")
     _last_error = ""   # progress: an older failure isn't why it's stuck
+    k = _match_step(cur, step) if _planned(cur) else None
+    if k == 0:
+        return f"Nothing ticked: my plan has steps 1 to {len(_planned(cur))}. {plan_line(cur)}"
+    if k is not None:
+        # Never fails over a match: an already-ticked step just says so.
+        ticked = tasks.tick(cur["id"], _planned(cur)[k - 1]["n"])
+        now = tasks.get(cur["id"]) or cur
+        return (f"{'Ticked' if ticked else 'Already ticked'} step {k}. {plan_line(now)}").strip()
+    notes = tasks.add_done_step(cur["id"], step, MAX_NOTES)
+    if _planned(cur):
+        return f"Noted, outside the plan. {plan_line(tasks.get(cur['id']))}"
     return f"Noted. {len(notes)} step{'s' if len(notes) != 1 else ''} done on: {cur['text']}"
+
+
+def _tool_plan_task(args: dict[str, Any]) -> str:
+    raw = args.get("steps")
+    if isinstance(raw, str):
+        raw = raw.splitlines()
+    raw = raw if isinstance(raw, list) else [raw]
+    steps = [s for s in (_line(x) for x in raw) if s]
+    if not steps:
+        return "No plan saved - give the steps, one short line each."
+    if len(steps) > PLAN_MAX_STEPS:
+        return (f"No plan saved - that's {len(steps)} steps and a plan holds up to "
+                f"{PLAN_MAX_STEPS}. Merge some and call plan_task again.")
+    cur = _current()
+    if cur is None:
+        return "No task in progress - set_task first, then plan it."
+    had = bool(_planned(cur))
+    tasks.replan(cur["id"], steps)
+    if cur["status"] == "open":
+        tasks.update(cur["id"], status="working")
+    line = plan_line(tasks.get(cur["id"]))
+    return f"{'Replanned' if had else 'Planned'}. {line}"
 
 
 def _tool_unblock_task(args: dict[str, Any]) -> str:
@@ -1660,6 +1851,7 @@ _HANDLERS = {
     "add_task": _tool_add_task,
     "clear_tasks": _tool_clear_tasks,
     "note_progress": _tool_note_progress,
+    "plan_task": _tool_plan_task,
     "unblock_task": _tool_unblock_task,
     "check_health": _tool_check_health,
     "save_memory": _tool_save_memory,
