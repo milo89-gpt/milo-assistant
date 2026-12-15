@@ -69,6 +69,13 @@ loop._play_announcements = lambda *a: None
 loop.llm.new_turn = lambda *a, **k: None  # takes #8's patient / should_stop
 written: list[list[dict]] = []   # what the memory writer was handed at each sleep
 loop.memory_writer.summarize_and_store = lambda h: written.append([dict(m) for m in h]) or ""
+# Since #6 (PR #29) sleep calls summarize_store_and_line, which also gives the session line.
+def fake_store_and_line(h):
+    written.append([dict(m) for m in h])
+    return None, ""
+
+
+loop.memory_writer.summarize_store_and_line = fake_store_and_line
 loop._MEMORY_OK = True
 
 
