@@ -1,5 +1,7 @@
 """Offline smoke for Milo's schedule: reminders and scheduled tasks (schedule.py,
-the schedule table in tasks.py, the four tools, and the loop's delivery).
+the schedule table in tasks.py, the four tools, and the loop's delivery), and
+his own timers and "needs you" email (selfwake.py, wake_me / tell_friend, the
+quiet session; #7).
 
 Run:
     apps\\milo-python\\.venv\\Scripts\\python.exe apps\\milo-python\\_smoke_schedule.py
@@ -7,7 +9,8 @@ Run:
 No network, no LLM, no mic, no speaker. The clock is faked (schedule.now), the
 local timezone is pinned (UTC-5, like Indianapolis in winter), tasks.DB_PATH,
 docs.DOCS_DIR and the meeting folder go to a temp dir, and speaking, email and
-the LLM turn are recorded instead of run.
+the LLM turn are recorded instead of run. sessions.DB_PATH and the last-wake
+stamp go to the temp dir too.
 """
 from __future__ import annotations
 
@@ -30,10 +33,16 @@ import docs      # noqa: E402
 import loop      # noqa: E402
 import mail      # noqa: E402
 import schedule  # noqa: E402
+import selfwake  # noqa: E402
+import sessions  # noqa: E402
 import tools     # noqa: E402
 
 docs.DOCS_DIR = _TMP / "docs"
 loop.MEETING_DIR = _TMP / "meetings"
+REAL_SESSIONS = sessions.DB_PATH
+REAL_SESSIONS_STAT = REAL_SESSIONS.stat().st_mtime_ns if REAL_SESSIONS.exists() else None
+sessions.DB_PATH = _TMP / "sessions.db"
+loop.LAST_WAKE_FILE = _TMP / "last_wake"
 loop._MEMORY_OK = False
 
 UTC = timezone.utc
@@ -378,7 +387,7 @@ check("nothing said during the meeting", SAID_IN_MEETING == [], SAID_IN_MEETING)
 check("said after it ended", SAID == ["call the bank"], SAID)
 held = [s for s in SENT if s[1] == "Reminders held during the meeting"]
 check("the held list emailed to the meeting address",
-      len(held) == 1 and held[0][0] == loop.MEETING_EMAIL_TO and "call the bank" in held[0][2], SENT)
+      len(held) == 1 and held[0][0] == mail.friend_address() and "call the bank" in held[0][2], SENT)
 check("no scheduled work started in the meeting", REPLIES == [])
 check("done in the store", tasks.schedule_pending() == [])
 
@@ -430,8 +439,320 @@ check("/schedule is a command, not a wake", loop._slash_command("/schedule") is 
 loop.ui.result = real_result
 check("prints what's coming", any("not yet" in t for t in shown), shown)
 
+
+# --------------------------------------------------------------------------- #
+# #7: his own timer (wake_me), the quiet session, the "needs you" email.
+import counters  # noqa: E402
+import json      # noqa: E402
+import os        # noqa: E402
+import sqlite3   # noqa: E402
+import skills    # noqa: E402
+
+FRIEND = mail.friend_address()
+
+print("== wake_me: a reason or a task, and the leash ==")
+fresh()
+set_clock(local(2026, 12, 15, 15, 0))
+out = tools.dispatch("wake_me", {"when": "in 30 minutes", "why": ""})
+check("no task and no reason: refused", out.startswith("Not set: say why"), out)
+check("... nothing stored", selfwake.upcoming() == [])
+out = tools.dispatch("wake_me", {"when": "in 30 minutes", "why": "check for the invoice reply"})
+check("with a reason: set, local time said", out == "My own timer is set for today at 3:30 PM: "
+      "check for the invoice reply.", out)
+out = tools.dispatch("list_schedule", {})
+check("in the same list, marked as his", "My own timer today at 3:30 PM: check for the invoice reply"
+      in out, out)
+out = tools.dispatch("wake_me", {"when": "in 5 minutes", "why": "too soon"})
+check(f"closer than {selfwake.SELF_WAKE_MIN_GAP_MIN} minutes from now: refused",
+      out.startswith("Not set: my own timer has to be at least"), out)
+out = tools.dispatch("wake_me", {"when": "3:35pm", "why": "too close"})
+check("within the gap of another timer: refused", out.startswith("Not set: I already have a timer at"), out)
+out = tools.dispatch("wake_me", {"when": "sometime later", "why": "vague"})
+check("a time it can't read: refused with an example", out.startswith("Not set.") and "tomorrow 9am" in out, out)
+for when in ("3:50pm",) + tuple(f"in {h} hours" for h in range(1, 9)):   # 3:50, 4 PM .. 11 PM
+    out = tools.dispatch("wake_me", {"when": when, "why": f"look at {when}"})
+    check(f"timer at {when} set", out.startswith("My own timer is set"), out)
+check(f"{selfwake.SELF_WAKES_PER_DAY} on the day", len(selfwake.upcoming()) == selfwake.SELF_WAKES_PER_DAY)
+out = tools.dispatch("wake_me", {"when": "11:30pm", "why": "one too many"})
+check("the eleventh in a day: refused", out.startswith(f"Not set: I already have "
+      f"{selfwake.SELF_WAKES_PER_DAY} of my own timers that day"), out)
+out = tools.dispatch("wake_me", {"when": "tomorrow 9am", "why": "new day"})
+check("the next day has its own ten", out.startswith("My own timer is set for tomorrow at 9 AM"), out)
+tid = tasks.create("chase the Acme invoice")
+out = tools.dispatch("wake_me", {"when": "tomorrow 10am", "why": "", "task_number": 1})
+e = next(e for e in selfwake.upcoming() if e["text"] == "chase the Acme invoice")
+check("a task number alone is reason enough, and the timer is tied to it",
+      out.endswith("chase the Acme invoice.") and e["task_id"] == tid, (out, e))
+out = tools.dispatch("wake_me", {"when": "tomorrow 11am", "why": "x", "task_number": 7})
+check("a task number that isn't there: refused", out.startswith("Not set: no task 7"), out)
+check("wake_me / tell_friend wired: schema, handler, label",
+      all(n in tools._HANDLERS and n in loop.TOOL_LABEL_TEXTS
+          and any(t["function"]["name"] == n for t in tools.TOOLS_SCHEMA)
+          for n in ("wake_me", "tell_friend")))
+
+print("== a schedule table from before #7 takes the 'self' kind in place ==")
+old_db = Path(tempfile.mkdtemp(dir=_TMP)) / "tasks.db"
+conn = sqlite3.connect(old_db)
+conn.executescript(tasks._SCHEDULE_SCHEMA.replace(", 'self'", ""))
+conn.execute("INSERT INTO schedule (kind, text, due, created_at) VALUES "
+             "('reminder', 'old one', '2026-12-20T14:00:00+00:00', '2026-12-01T00:00:00+00:00')")
+conn.commit()
+conn.close()
+tasks.DB_PATH = old_db
+try:
+    new_id = tasks.schedule_add("self", "after", "2026-12-21T14:00:00+00:00", "", "milo")
+    check("a self row goes in", tasks.schedule_get(new_id)["kind"] == "self")
+    check("the old row is kept", [r["text"] for r in tasks.schedule_pending()] == ["old one", "after"])
+except sqlite3.Error as err:
+    check("a self row goes in", False, err)
+
+print("== missed while off: his own timer isn't said, it stays due ==")
+fresh()
+SAID.clear()
+set_clock(local(2026, 12, 15, 15, 0))
+selfwake.set_timer("in 30 minutes", "look again")
+set_clock(local(2026, 12, 15, 18, 0))
+loop._announce_missed()
+check("nothing said at startup", SAID == [], SAID)
+check("still pending, so the thread runs it quietly", len(selfwake.upcoming()) == 1
+      and schedule.poll_once() == 1)
+schedule.drain()
+
+# A quiet session, as main() runs one: _mark_wake, _due_turn, then sleep.
+OUTS: list[str] = []
+DURING: list[tuple] = []
+SCRIPT: list = []
+
+
+def scripted_reply(text, *, resume=False):
+    REPLIES.append(text)
+    counters.bump(counters.TURNS)
+    DURING.append((loop._silent, selfwake.quiet(), tools.get_task()))
+    for step in SCRIPT:
+        OUTS.append(step())
+    if tools._sleep_requested:
+        tools._sleep_requested = False
+        return "sleep"
+    return None
+
+
+def run_quiet(entry):
+    """main(): a due self entry while asleep."""
+    loop._mark_wake("own_timer", why=entry["text"])
+    loop._begin_quiet()
+    go = loop._due_turn(entry)
+    loop._on_sleep_or_exit()
+    return go
+
+
+loop.reply = scripted_reply
+print("== a quiet session: no chime, nothing said, one timer, one email ==")
+fresh()
+SAID.clear(), PLAYED.clear(), SENT.clear(), REPLIES.clear(), OUTS.clear(), DURING.clear()
+set_clock(local(2026, 12, 15, 15, 0))
+tid = tasks.create("chase the Acme invoice")
+tasks.create("tidy the desktop", front=True)
+selfwake.set_timer("in 30 minutes", "check for the Acme reply", tasks.get(tid))
+set_clock(local(2026, 12, 15, 15, 31))
+schedule.poll_once()
+entry = schedule.inbox.get_nowait()
+schedule.arrived.clear()
+SCRIPT[:] = [
+    lambda: tools.dispatch("wake_me", {"when": "in 1 hour", "why": "look again"}),
+    lambda: tools.dispatch("wake_me", {"when": "in 2 hours", "why": "and again"}),
+    lambda: tools.dispatch("send_email", {"to": "stranger@example.com", "subject": "hi",
+                                          "body": "hello", "confirmed": True}),
+    lambda: tools.dispatch("tell_friend", {"kind": "needs", "subject": "which invoice to pay",
+                                           "did": "Found two invoices from Acme",
+                                           "need": "to know which one to pay",
+                                           "next": "pay it once you say"}),
+    lambda: tools.dispatch("tell_friend", {"kind": "done", "subject": "again", "did": "x",
+                                           "next": "y"}),
+]
+was_silent = loop._silent
+go = run_quiet(entry)
+check("one turn, off the self-wake nudge", len(REPLIES) == 1 and REPLIES[0].startswith(
+      "(My own timer: check for the Acme reply. Nobody is here."), REPLIES)
+check("silent and quiet for the whole turn", DURING and DURING[0][:2] == (True, True), DURING)
+check("the task the timer is for is current", DURING and DURING[0][2] == "chase the Acme invoice", DURING)
+check("no chime, nothing said by code", PLAYED == [] and SAID == [], (PLAYED, SAID))
+check("voice back after, as it was", loop._silent == was_silent and not selfwake.quiet())
+check("first timer of the session set", OUTS[0].startswith("My own timer is set"), OUTS[0])
+check("a second timer in one quiet session: refused", OUTS[1].startswith("Not set: I've already set one"), OUTS[1])
+check("email to anyone else: refused", OUTS[2].startswith("Not sent: nobody is here"), OUTS[2])
+check("tell_friend sends, then stops", OUTS[3].startswith("Emailed my friend") and go == "sleep", (OUTS[3], go))
+check("a second email in the session: refused", OUTS[4].startswith("Not sent: I've already emailed"), OUTS[4])
+check("exactly one email, to his friend's address", len(SENT) == 1 and SENT[0][0] == FRIEND, SENT)
+subj, body = (SENT[0][1], SENT[0][2]) if SENT else ("", "")
+check("subject: 'Milo needs you: ...' with the task id",
+      subj == f"Milo needs you: which invoice to pay [task {tid}]", subj)
+check("body: what I did, what I need, what I'll do next",
+      "What I did:\nFound two invoices from Acme" in body and "What I need:\nto know which one to pay"
+      in body and "What I'll do next:\npay it once you say" in body, body)
+t = tasks.get(tid)
+check("the task waits on his friend", t["status"] == "blocked"
+      and t["blocked_reason"].startswith("waiting on my friend"), t)
+row = sessions.recent(1)
+check("logged as a session: my own timer, with the why",
+      row and row[0]["trigger"] == "own_timer"
+      and row[0]["summary"].startswith("My timer was for: check for the Acme reply."), row)
+
+print("== next friend wake: his first line is what's waiting ==")
+SAID.clear()
+loop._friend_back()
+check("'While you were away I ... and I need ...'",
+      SAID == ["While you were away I found two invoices from Acme, and I need to know which one "
+               "to pay."], SAID)
+check("it's in the conversation", loop._history[-1]["content"] == (SAID[0] if SAID else None))
+check("the waiting task is picked back up, in front",
+      tasks.get(tid)["status"] == "open" and tools.get_task() == "chase the Acme invoice", tools.get_task())
+SAID.clear()
+loop._friend_back()
+check("said once", SAID == [], SAID)
+loop._on_sleep_or_exit()
+
+print("== an emailed answer picks the waiting task back up ==")
+SENT.clear(), REPLIES.clear(), SAID.clear(), DURING.clear()
+SCRIPT[:] = []
+set_clock(local(2026, 12, 15, 16, 0))
+selfwake.begin_quiet()
+selfwake.tell("needs", "which invoice to pay", "found two invoices", "to know which one", "pay it",
+              tasks.get(tid))
+selfwake.end_quiet()
+SENT.clear()
+reply_msg = {"from_email": FRIEND.upper(), "from": "Will",
+             "subject": f"Re: Milo needs you: which invoice to pay [task {tid}]",
+             "body": "Pay the March one."}
+check("matched to its task", (selfwake.answered_task(reply_msg) or {}).get("id") == tid)
+check("no tag: not an answer", selfwake.answered_task({**reply_msg, "subject": "Re: lunch"}) is None)
+check("someone else: not an answer",
+      selfwake.answered_task({**reply_msg, "from_email": "bob@example.com"}) is None)
+loop._mark_wake("email")
+loop._mail_turn({"contact": {"name": "Will"}, "msg": reply_msg})
+check("not announced, nothing said", SAID == [] and PLAYED == [], SAID)
+check("one turn with the answer, not the contact-mail nudge",
+      len(REPLIES) == 1 and "Pay the March one." in REPLIES[0] and "chase the Acme invoice" in REPLIES[0]
+      and "An email just arrived" not in REPLIES[0], REPLIES)
+check("worked quietly, on that task", DURING and DURING[0] == (True, True, "chase the Acme invoice"), DURING)
+check("no longer waiting", tasks.get(tid)["status"] == "open" and selfwake.waiting() == [])
+loop._on_sleep_or_exit()
+check("nothing more emailed", SENT == [], SENT)
+os.environ["FRIEND_EMAIL"] = "friend@example.com"
+try:
+    import contacts   # noqa: E402
+    import mailwatch  # noqa: E402
+    contacts.DB_PATH = _TMP / "contacts.db"
+    mailwatch._last_reply.clear()
+    tagged = {"from_email": "friend@example.com", "subject": f"Re: x [task {tid}]", "body": "ok"}
+    check("FRIEND_EMAIL in .env moves the address", mail.friend_address() == "friend@example.com")
+    check("mailwatch lets his friend's answer through, even if not a contact",
+          mailwatch._check(tagged, 0.0) is not None)
+    mailwatch._last_reply.clear()
+    check("... but not his friend's other mail from a non-contact",
+          mailwatch._check({**tagged, "subject": "lunch?"}, 0.0) is None)
+finally:
+    del os.environ["FRIEND_EMAIL"]
+
+print("== an unapproved script in a quiet session waits, and becomes the email ==")
+fresh()
+SAID.clear(), SENT.clear(), REPLIES.clear(), OUTS.clear()
+set_clock(local(2026, 12, 15, 15, 0))
+tid = tasks.create("back up the photos", front=True)
+selfwake.set_timer("in 20 minutes", "run the backup", tasks.get(tid))
+set_clock(local(2026, 12, 15, 15, 21))
+schedule.poll_once()
+entry = schedule.inbox.get_nowait()
+schedule.arrived.clear()
+DENIED = []
+
+
+class _Pending:
+    skill, script, key = "backup", "run-backup.py", "backup/run-backup.py"
+
+
+real_pending, real_deny = skills.pending_approval, skills.deny
+skills.pending_approval = lambda skill, script: _Pending()
+skills.deny = lambda p, why: DENIED.append(why)
+SCRIPT[:] = [lambda: loop._confirm_script(json.dumps({"skill": "backup", "script": "run-backup.py"}))]
+try:
+    run_quiet(entry)
+finally:
+    skills.pending_approval, skills.deny = real_pending, real_deny
+check("not asked aloud, not waited on", SAID == [] and DENIED == ["no-answer"], (SAID, DENIED))
+check("the refusal says it waits for his friend", OUTS and OUTS[0].startswith("Nobody is here to okay"), OUTS)
+check("the session ends with exactly one email, to his friend",
+      len(SENT) == 1 and SENT[0][0] == FRIEND and SENT[0][1].startswith("Milo needs you: your okay")
+      and SENT[0][1].endswith(f"[task {tid}]"), SENT)
+check("the task waits on his friend", tasks.get(tid)["status"] == "blocked")
+
+print("== the daily email cap, and friend-only ==")
+fresh()
+set_clock(local(2026, 12, 15, 15, 0))
+try:
+    selfwake.tell("done", "x", "did it", "", "nothing", None)
+    check("outside a quiet session: refused (his friend is here)", False)
+except selfwake.Refused as err:
+    check("outside a quiet session: refused (his friend is here)", "my friend is here" in str(err), err)
+for _ in range(selfwake.NEED_EMAILS_PER_DAY):
+    selfwake._count_sent()
+selfwake.begin_quiet()
+SENT.clear()
+try:
+    selfwake.tell("done", "x", "did it", "", "nothing", None)
+    check(f"the {selfwake.NEED_EMAILS_PER_DAY + 1}th email in a day: refused", False)
+except selfwake.Refused as err:
+    check(f"the {selfwake.NEED_EMAILS_PER_DAY + 1}th email in a day: refused",
+          f"{selfwake.NEED_EMAILS_PER_DAY} times today" in str(err) and SENT == [], err)
+selfwake.end_quiet()
+set_clock(local(2026, 12, 16, 9, 0))
+check("a new day starts the count again", selfwake.sent_today() == 0)
+
+print("== quiet hours ==")
+for (h, mi), want in {(23, 0): True, (6, 59): True, (7, 0): False, (15, 0): False, (22, 0): True}.items():
+    check(f"{h:02d}:{mi:02d} quiet: {want}", selfwake.in_quiet_hours(local(2026, 12, 15, h, mi)) == want)
+
+print("== a self-wake due in a meeting waits until it ends ==")
+fresh()
+SAID.clear(), SENT.clear(), SAID_IN_MEETING.clear(), REPLIES.clear()
+set_clock(local(2026, 12, 15, 14, 0))
+selfwake.set_timer("2:10pm", "check the build")
+lines = iter(["notes", "Milo stop meeting"])
+loop.capture_and_transcribe = meeting_capture
+loop._play_announcements = meeting_play
+loop.run_meeting_mode()
+loop._play_announcements = fake_play
+loop.capture_and_transcribe = real_capture
+check("not worked in the meeting", REPLIES == [] and SAID_IN_MEETING == [], (REPLIES, SAID_IN_MEETING))
+check("back on the queue for after", schedule.inbox.qsize() == 1 and schedule.arrived.is_set()
+      and schedule.inbox.queue[0]["kind"] == "self")
+check("not in his friend's held-reminders email", not any("check the build" in s[2] for s in SENT), SENT)
+schedule.drain()
+
+print("== his friend stays in charge: cancel your timers, /timers ==")
+fresh()
+SAID.clear()
+set_clock(local(2026, 12, 15, 15, 0))
+selfwake.set_timer("in 30 minutes", "one")
+selfwake.set_timer("in 1 hour", "two")
+schedule.add("reminder", "call Mom", "5pm")
+check("'Milo, cancel your timers' heard", bool(loop.CANCEL_TIMERS_RE.search("Milo, cancel your timers")))
+check("... not 'cancel my reminder'", not loop.CANCEL_TIMERS_RE.search("cancel my reminder"))
+shown = []
+loop.ui.result = lambda text, **kw: shown.append(text)
+check("/timers is a command, not a wake", loop._slash_command("/timers") is None)
+loop.ui.result = real_result
+check("/timers lists only his own", len(shown) == 2 and all(t.startswith("My own timer") for t in shown), shown)
+loop._cancel_timers()
+check("cancelled, and said so", SAID == ["Okay, I cancelled 2 of my timers."], SAID)
+check("his friend's reminder stays", [e["text"] for e in schedule.upcoming()] == ["call Mom"])
+selfwake.set_timer("in 2 hours", "three")
+loop._slash_command("/timers cancel")
+check("/timers cancel", selfwake.upcoming() == [])
+
 print("== real store untouched ==")
 check("data/tasks.db not written", (REAL_DB.stat().st_mtime_ns if REAL_DB.exists() else None) == REAL_STAT)
+check("data/sessions.db not written",
+      (REAL_SESSIONS.stat().st_mtime_ns if REAL_SESSIONS.exists() else None) == REAL_SESSIONS_STAT)
 
 shutil.rmtree(_TMP, ignore_errors=True)
 print(f"\n{PASSES} passed, {FAILS} failed")

@@ -132,7 +132,7 @@ started." and becomes a **silent recorder**: every utterance is transcribed and
 saved, but he says nothing and won't reply. A background thread summarizes each
 minute (Key Ideas / Decisions / Q&A). Say **"Milo stop meeting"** and he builds a
 final **Topics + Action Items** summary, appends all the minute notes, **emails it
-to `MEETING_EMAIL_TO`**, **saves it as a markdown file on the desktop**, saves the
+to his friend** (`FRIEND_EMAIL` in `.env`), **saves it as a markdown file on the desktop**, saves the
 final summary to memory, says "Meeting ended. Milo is asleep.", and returns to
 sleep.
 
@@ -147,7 +147,7 @@ sleep.
 
 | Constant (`loop.py`) | Default | Effect |
 |---|---|---|
-| `MEETING_EMAIL_TO` | `william.rice@promazo.com` | Recipient of the summary email. |
+| `FRIEND_EMAIL` (`.env`) | the seeded contact's address | Recipient of the summary email (and of his "needs you" email). |
 | `MEETING_MINUTE_S` | 60.0 | How often minute summaries fire. |
 | `MEETING_MAX_S` | 10800 | Safety cap (3 h) that auto-stops the meeting. |
 

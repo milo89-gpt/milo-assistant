@@ -41,6 +41,7 @@ import mail
 import mailwatch
 import models
 import schedule
+import selfwake
 import sessions
 import skills
 import speak
@@ -158,6 +159,8 @@ TOOL_LABEL_TEXTS: dict[str, str] = {
     "schedule_task": "Putting that on my schedule.",
     "list_schedule": "Checking my schedule.",
     "cancel_schedule": "Taking that off my schedule.",
+    "wake_me": "Setting myself a timer.",
+    "tell_friend": "Emailing my friend.",
     "check_health": "Checking how I'm feeling.",
     "save_memory": "Saving a memory.",
     "web_search": "Searching the web.",
@@ -419,6 +422,25 @@ SCHEDULED_NUDGE = (
     "one is needed), note_progress as each step succeeds, and when it's finished "
     "clear it with set_task, an empty task and a one-line result. Then say in one "
     "short sentence what I did.)")
+# His own timer (selfwake.py, #7) came due: a quiet session. Nothing he says is
+# spoken (loop._silent is on for the whole session); tell_friend is the one way out
+# to his friend, and code enforces every limit on it.
+SELF_WAKE_NUDGE = (
+    "(My own timer: {why}. Nobody is here. I work quietly with my tools and every usual "
+    "rule. If I need my friend - an answer, an okay, or I'm stuck - or I finish something "
+    "my friend asked for, I use tell_friend once and stop. If there's nothing to do yet, "
+    "I can set one more timer with wake_me, or just stop.)")
+# His friend answered one of those emails: the task it was about is current again.
+ANSWER_NUDGE = (
+    "(My friend answered my email about my task \"{task}\". Nobody is here; I work "
+    "quietly. Their answer:\n---\n{body}\n---\nI carry on with the task using that "
+    "answer. If I need my friend again, I use tell_friend once and stop.)")
+# "Milo, cancel your timers": his own timers only (his friend's reminders stay).
+CANCEL_TIMERS_RE = re.compile(r"\bcancel\b.*\b(?:your|my)\s+(?:own\s+)?timers?\b", re.IGNORECASE)
+_quiet_restore: bool | None = None   # _silent before a quiet session, while one runs
+_friend_present = False              # his friend has talked to him since he woke
+_held_self: list[dict] = []          # his own timers that came due while his friend was here
+
 # "Milo, snooze that": the last reminder said, again in schedule.SNOOZE_MIN minutes.
 SNOOZE_RE = re.compile(r"\bsnooze\b", re.IGNORECASE)
 SNOOZE_WINDOW_S = 30 * 60      # how long after a reminder "snooze that" still means it
@@ -431,8 +453,8 @@ MISSED_SAID_TEXT = "While I was off, these came due."
 # "Milo start meeting" begins a silent recording session: every utterance is
 # transcribed and appended, a background thread summarizes each minute, and on
 # "Milo stop meeting" the minutes are rolled into a final summary that is emailed
-# out and saved to memory. See run_meeting_mode().
-MEETING_EMAIL_TO = "william.rice@promazo.com"
+# out (to mail.friend_address(), FRIEND_EMAIL in .env) and saved to memory. See
+# run_meeting_mode().
 MEETING_MINUTE_S = 60.0          # cadence of the per-minute summaries
 MEETING_FINAL_SUMMARY_TIMEOUT_S = 240.0  # read timeout for the big final-summary roll-up
 MEETING_MAX_S = 3 * 3600         # safety cap: auto-stop a runaway meeting
@@ -715,7 +737,7 @@ def _ago(seconds: float) -> str:
     return f"{days}d{hours}h ago" if hours else f"{days}d ago"
 
 
-def _mark_wake(trigger: str = "friend_voice") -> None:
+def _mark_wake(trigger: str = "friend_voice", why: str = "") -> None:
     """Record an asleep->awake edge: remember the *previous* wake, stamp this one,
     and open a session (`sessions.TRIGGERS` says what woke him).
 
@@ -724,7 +746,7 @@ def _mark_wake(trigger: str = "friend_voice") -> None:
     """
     global _last_wake_ts
     now = time.time()
-    sessions.open(trigger, now=now)
+    sessions.open(trigger, now=now, why=why)
     try:
         _last_wake_ts = float(LAST_WAKE_FILE.read_text().strip())
     except Exception:
@@ -1303,6 +1325,15 @@ def _confirm_script(raw_args: str) -> str | None:
     if p is None:
         return None
     stem = Path(p.script).stem.replace("-", " ").replace("_", " ")
+    if selfwake.quiet():
+        # Nobody is here to say yes: no question, no wait. It becomes a "needs you"
+        # email (selfwake.end_quiet) unless he emails about it himself.
+        skills.deny(p, "no-answer")
+        cur = tools.current_task()
+        selfwake.note_need(f"your okay, in person, to run {stem} from {p.skill}",
+                           cur["id"] if cur else None)
+        return (f"Nobody is here to okay {p.script}, so I didn't run it. It waits until my "
+                "friend is here to say yes; I can tell my friend with tell_friend.")
     try:
         speak_streaming(iter([f"Should I run {stem} from {p.skill} now? Say yes, no, or always."]))
     except Exception as e:
@@ -1829,6 +1860,7 @@ def _resume_task() -> None:
     if (not _turn_interrupted and tools.get_task() == task
             and (_resume_blocked or _resumes >= MAX_RESUMES)
             and tools.is_list_task(task)):
+        tid = tools.task_id(task)
         if tools.fail_task(task):
             question = tools.take_strike_question()
             ui.warn(f"stuck on '{task}' - " + ("parked with a question" if question else "blocked"))
@@ -1836,21 +1868,29 @@ def _resume_task() -> None:
                 _say_aloud(question)
                 if _history and _history[-1]["role"] == "assistant":
                     _history[-1]["content"] = f"{_history[-1]['content']} {question}".strip()
+            else:
+                # Alone (a quiet session, #7), nobody hears it: his friend gets it by
+                # email when the session ends. note_need does nothing outside one.
+                selfwake.note_need(question or f"help with \"{task}\" - I got stuck on it", tid)
         else:
             ui.status(f"stuck on '{task}' - strike {tools.strikes(task)} of {tools.TASK_MAX_FAILS}")
         _resumes, _resume_blocked = 0, not tools.get_task()
 
 
-def _mail_turn(item: dict) -> None:
+def _mail_turn(item: dict) -> str | None:
     """Mail from a contact: say so aloud, then one small turn that replies.
 
     The friend's task is set aside while the email turn starts. An email is a
     long-standing task: if it's still set when the turn ends (unfinished), it stays
     so the resume path picks it up. If he cleared it (done), the friend's task is
-    put back so it can resume.
+    put back so it can resume. His friend's answer to one of his "needs you"
+    emails isn't announced: it goes to the task it answers (_answer_turn).
     """
     global _resumes, _resume_blocked
     contact, msg = item["contact"], item["msg"]
+    answered = selfwake.answered_task(msg)
+    if answered is not None:
+        return _answer_turn(answered, msg)
     name = contact.get("name") or msg.get("from") or "someone"
     subject = (msg.get("subject") or "").strip()
     ui.blank()
@@ -1926,16 +1966,19 @@ def _say_reminder(entry: dict) -> None:
     _last_reminder = (entry, time.monotonic())
 
 
-def _due_turn(entry: dict) -> None:
+def _due_turn(entry: dict) -> str | None:
     """Something on the schedule came due (schedule.py), taken between
     utterances. A reminder is said. A scheduled task is announced in one line,
     set as the current task, and worked; an unfinished one carries on through
     the resume path like any task. Space during the announcement skips the work
-    (the entry has fired; a repeat comes back at its next time)."""
+    (the entry has fired; a repeat comes back at its next time). One of his own
+    timers is a quiet session (_self_wake_turn). Returns "sleep" when the turn asked to."""
     global _resumes, _resume_blocked
     if not schedule.claim(entry):
         ui.note(f"schedule: '{entry['text']}' was cancelled or already done - skipped")
         return
+    if entry["kind"] == selfwake.KIND:
+        return _self_wake_turn(entry)
     if entry["kind"] == "reminder":
         _say_reminder(entry)
         return
@@ -1949,8 +1992,97 @@ def _due_turn(entry: dict) -> None:
     _resumes = 0
     # TODO(#8): once PR #27 lands, run this turn patient (llm.PATIENT / reply(patient=True))
     # so a scheduled job waits out Groq's rate limit instead of falling back.
-    reply(SCHEDULED_NUDGE.format(task=entry["text"]))
+    go = reply(SCHEDULED_NUDGE.format(task=entry["text"]))
     _resume_blocked = _turn_interrupted or _turn_calls <= _turn_failed
+    return go
+
+
+def _begin_quiet() -> None:
+    """A quiet session: his own timer, or an answer to his email, with nobody here.
+    Replies are printed, never spoken (_silent), until it ends - _end_quiet runs in
+    _on_sleep_or_exit's finally, so a crash can't leave him mute."""
+    global _silent, _quiet_restore
+    if _quiet_restore is None:
+        _quiet_restore = _silent
+    _silent = True
+    selfwake.begin_quiet()
+
+
+def _end_quiet(send: bool = True) -> None:
+    """End a quiet session. `send`: nobody came, so a need code noticed goes out
+    by email; otherwise his friend is here and it waits for the waiting line."""
+    global _silent, _quiet_restore
+    if _quiet_restore is None:
+        return
+    try:
+        what = selfwake.end_quiet(send=send)
+        if what:
+            ui.note(f"quiet session: {what}")
+    except Exception as e:
+        ui.warn(f"needs-you email failed: {type(e).__name__}: {e}")
+    finally:
+        _silent, _quiet_restore = _quiet_restore, None
+
+
+def _self_wake_turn(entry: dict) -> str | None:
+    """His own timer came due (already claimed): no chime, nothing spoken, one
+    turn off SELF_WAKE_NUDGE. An unfinished task carries on through the resume
+    path, still quiet. Every rule still applies; tools refuses the rest."""
+    global _resumes, _resume_blocked
+    ui.blank()
+    ui.event("my own timer", detail=entry["text"])
+    _begin_quiet()
+    if entry.get("task_id"):
+        tools.focus_task(int(entry["task_id"]))
+    _resumes = 0
+    with tools.task_origin("milo"):
+        go = reply(SELF_WAKE_NUDGE.format(why=entry["text"]))
+    _resume_blocked = _turn_interrupted or _turn_calls <= _turn_failed
+    return go
+
+
+def _answer_turn(task: dict, msg: dict) -> str | None:
+    """His friend answered his "needs you" email: the task is current again and he
+    carries on, quietly (nobody is necessarily at the box)."""
+    global _resumes, _resume_blocked
+    ui.blank()
+    ui.event("my friend answered", detail=task["text"])
+    if not _friend_present:
+        _begin_quiet()
+    selfwake.take_answer(task)
+    tools.focus_task(task["id"])
+    _resumes = 0
+    go = reply(ANSWER_NUDGE.format(task=task["text"], body=msg.get("body") or "(empty)"))
+    _resume_blocked = _turn_interrupted or _turn_calls <= _turn_failed
+    return go
+
+
+def _friend_back() -> None:
+    """His friend is talking to him: a quiet session ends (his voice is back), and
+    what's waiting is his first line. Said once; the tasks waiting on an answer are
+    picked back up, since his friend is here to give it."""
+    global _friend_present
+    _friend_present = True
+    _end_quiet(send=False)
+    try:
+        line = selfwake.take_waiting_line()
+    except Exception as e:   # a bad store must not cost his friend a turn
+        ui.warn(f"waiting line not read: {type(e).__name__}: {e}")
+        return
+    if not line:
+        return
+    ui.event("while you were away")
+    _say(line)
+    _history.append({"role": "user", "content": "(My friend is back.)"})
+    _history.append({"role": "assistant", "content": line})
+
+
+def _cancel_timers() -> None:
+    """ "Milo, cancel your timers": his own timers go; his friend's reminders stay."""
+    _end_quiet(send=False)   # his friend is here, so he can answer out loud
+    n = selfwake.cancel_all()
+    ui.event("my timers cancelled", detail=str(n))
+    _say(f"Okay, I cancelled {n} of my timers." if n else "I don't have any timers set.")
 
 
 def _snooze_last() -> bool:
@@ -1974,6 +2106,10 @@ def _held_after_meeting() -> None:
     held = schedule.drain()
     said, later = [], []
     for entry in held:
+        if entry["kind"] == selfwake.KIND:   # his own timer: quietly, after; not his friend's news
+            schedule.inbox.put(entry)
+            schedule.arrived.set()
+            continue
         if entry["kind"] != "reminder":
             later.append(entry)
             continue
@@ -1990,8 +2126,8 @@ def _held_after_meeting() -> None:
               for e in later]
     body = "These came due during the meeting and waited until it ended:\n\n" + "\n".join(lines) + "\n"
     try:
-        mail.send(MEETING_EMAIL_TO, "Reminders held during the meeting", body)
-        ui.step("held reminders emailed", MEETING_EMAIL_TO)
+        mail.send(mail.friend_address(), "Reminders held during the meeting", body)
+        ui.step("held reminders emailed", mail.friend_address())
     except mail.MailConfigError as e:
         ui.step("held reminders emailed", f"skipped - {e}", ok=False)
     except Exception as e:
@@ -2022,8 +2158,8 @@ def _on_sleep_or_exit(ending: str = "slept") -> None:
     """Drain `_history` into a memory summary and close the session. Called at
     sleep, when a meeting starts, and at loop exit."""
     global _history, _resumes, _resume_blocked, _seeded_task, _run_log, _run_facts
-    global _history_note, _history_start, _history_gen, _fold_done
-    _resumes, _resume_blocked = 0, False
+    global _history_note, _history_start, _history_gen, _fold_done, _friend_present
+    _resumes, _resume_blocked, _friend_present = 0, False, False
     # The note ends with the talk; a fold still running is dropped by the gen bump.
     _history_note, _history_start, _fold_done = [], 0, None
     _history_gen += 1
@@ -2042,16 +2178,19 @@ def _on_sleep_or_exit(ending: str = "slept") -> None:
             except Exception as e:
                 ui.warn(f"memory write failed: {type(e).__name__}: {e}")
     finally:
-        # Even on a Ctrl-C mid-summary: no line of his own means code writes one.
-        sess = sessions.current()
         try:
-            sid = sessions.close(line, task=task, ending=ending,
-                                 tools_used=sessions.tools_from_history(_history))
-            # His words, kept for search_history before _history is drained.
-            history.index_session(sid, _history,
-                                  started_at=sess["started_at"] if sess else None)
+            _end_quiet()   # nobody came: a need code noticed goes by email; his voice is back
         finally:
-            _history = []
+            # Even on a Ctrl-C mid-summary: no line of his own means code writes one.
+            sess = sessions.current()
+            try:
+                sid = sessions.close(line, task=task, ending=ending,
+                                     tools_used=sessions.tools_from_history(_history))
+                # His words, kept for search_history before _history is drained.
+                history.index_session(sid, _history,
+                                      started_at=sess["started_at"] if sess else None)
+            finally:
+                _history = []
 
 
 def capture_and_transcribe(*, onset_timeout: float | None = None,
@@ -2354,6 +2493,7 @@ SLASH_HELP = [
     "  /health - my vitals, printed instead of read aloud",
     "  /tasks - my task list, with each plan and where I am in it",
     "  /schedule - reminders and scheduled jobs coming up",
+    "  /timers [cancel] - my own timers, or cancel them all",
     "  /sessions [days] - what I did each time I was awake (today, or the last N days)",
     "  /history <words> - find the exact words in past meetings and conversations",
     "  /silent - toggle: replies are printed, not spoken",
@@ -2529,6 +2669,14 @@ def _slash_command(text: str) -> str | None:
         _slash_sessions(arg)
     elif cmd == "history":
         _slash_history(arg)
+    elif cmd in ("timers", "timer"):
+        if arg.lower() == "cancel":
+            ui.event("my timers cancelled", detail=str(selfwake.cancel_all()))
+        else:
+            mine = selfwake.upcoming()
+            ui.event(f"{len(mine)} of my own timers")
+            for e in mine:
+                ui.result(schedule.describe(e))
     elif cmd == "silent":
         global _silent
         _silent = not _silent
@@ -2904,8 +3052,8 @@ def run_meeting_mode() -> None:
         subject = f"Meeting summary - {when}"
 
         try:
-            mail.send(MEETING_EMAIL_TO, subject, body)
-            ui.step("emailed", MEETING_EMAIL_TO)
+            mail.send(mail.friend_address(), subject, body)
+            ui.step("emailed", mail.friend_address())
         except mail.MailConfigError as e:
             ui.step("emailed", f"skipped - {e}", ok=False)
         except Exception as e:
@@ -3058,6 +3206,10 @@ def main() -> int:
     try:
         while True:
             if not awake:
+                # His own timers that waited while his friend was here go now, quietly.
+                while _held_self:
+                    schedule.inbox.put(_held_self.pop(0))
+                    schedule.arrived.set()
                 # 1. Check for queued mail and anything on the schedule now due
                 got = next_input(take_mail=True, take_due=True)
                 if got is None:
@@ -3065,6 +3217,8 @@ def main() -> int:
                     if _check_scripts_and_wake():
                         ui.event("Background process finished")
                         _mark_wake("own_timer")
+                        if selfwake.in_quiet_hours():
+                            _begin_quiet()   # he woke himself in quiet hours: no voice
                         counters.mark_session()
                         awake = True
                         # Trigger a turn to let him report on the script
@@ -3077,14 +3231,23 @@ def main() -> int:
                     _mark_wake("email")
                     counters.mark_session()
                     awake = True
-                    _mail_turn(transcript)
+                    if _mail_turn(transcript) == "sleep":
+                        _on_sleep_or_exit()
+                        awake = False
                     continue
                 if kind == "due":
                     # A reminder or scheduled job wakes him with no chime: saying it is the chime.
-                    _mark_wake()   # TODO(#6): _mark_wake("reminder") once PR #29's sessions.py lands
+                    # His own timer wakes him with no chime too, and he says nothing at all.
+                    own = transcript["kind"] == selfwake.KIND
+                    _mark_wake("own_timer" if own else "reminder",
+                               why=transcript["text"] if own else "")
                     counters.mark_session()
                     awake = True
-                    _due_turn(transcript)
+                    if own:
+                        _begin_quiet()   # from the first moment, even if the timer was cancelled
+                    if _due_turn(transcript) == "sleep":
+                        _on_sleep_or_exit()
+                        awake = False
                     continue
                 # Typing is unambiguous intent: no wake word needed, no chime.
                 typed = kind == "typed"
@@ -3108,6 +3271,9 @@ def main() -> int:
                     continue
                 if SNOOZE_RE.search(transcript) and _snooze_last():
                     continue
+                if CANCEL_TIMERS_RE.search(transcript):
+                    _cancel_timers()
+                    continue
                 # Instant wake ack: a random pre-rendered "yeah?" plays right
                 # now, filling the first-reply latency so waking feels immediate.
                 if not typed:
@@ -3125,6 +3291,7 @@ def main() -> int:
                 if not echoed:
                     ui.blank()
                     ui.friend(prompt)
+                _friend_back()   # what's waiting from his own time is his first line
                 if _friend_turn(prompt) == "sleep":
                     # Trigger the sleep transition inside the awake loop
                     ui.status("asleep - told to sleep")
@@ -3134,6 +3301,12 @@ def main() -> int:
                     continue
                 awake = True
             else:
+                if selfwake.stopped():
+                    # A quiet session that emailed his friend is over: he sleeps.
+                    ui.status("asleep - emailed my friend")
+                    _on_sleep_or_exit()
+                    awake = False
+                    continue
                 # A set task keeps him working: he carries straight on, no wait.
                 # Something already waiting (a half-typed line, queued mail) goes
                 # first; his friend jumps in mid-turn with Space or Enter.
@@ -3158,10 +3331,18 @@ def main() -> int:
 
                 kind, transcript, echoed = got
                 if kind == "mail":
-                    _mail_turn(transcript)
+                    if _mail_turn(transcript) == "sleep":
+                        _on_sleep_or_exit()
+                        awake = False
                     continue
                 if kind == "due":
-                    _due_turn(transcript)
+                    if transcript["kind"] == selfwake.KIND and not selfwake.quiet():
+                        # His friend is here: his own timer waits until he's alone.
+                        _held_self.append(transcript)
+                        continue
+                    if _due_turn(transcript) == "sleep":
+                        _on_sleep_or_exit()
+                        awake = False
                     continue
                 if not transcript:
                     # VAD fired but whisper got nothing - stay awake, timer resets.
@@ -3178,6 +3359,9 @@ def main() -> int:
                     continue
                 if not cmd and SNOOZE_RE.search(transcript) and _snooze_last():
                     continue
+                if not cmd and CANCEL_TIMERS_RE.search(transcript):
+                    _cancel_timers()
+                    continue
                 if go_sleep or is_sleep_command(transcript):
                     ui.status("asleep - told to sleep")
                     _play_random(_SLEEP_AUDIO)
@@ -3187,6 +3371,7 @@ def main() -> int:
                 if not echoed:
                     ui.blank()
                     ui.friend(transcript)
+                _friend_back()
                 if _friend_turn(transcript) == "sleep":
                     ui.status("asleep - told to sleep")
                     _play_random(_SLEEP_AUDIO)
