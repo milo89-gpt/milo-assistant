@@ -4,7 +4,8 @@ Fired by `loop.py` at two trigger points:
 - the `awake -> asleep` transition (10s of silence)
 - conversation end (KeyboardInterrupt / loop exit, via try/finally)
 
-Calls the chat LLM (`llm.chat_once_json`, Groq by default) in JSON-object mode
+Calls the LLM (`llm.chat_once_json(background=True)`: the background model if
+MILO_LLM_BACKGROUND_MODEL / _URL are set, else the chat model) in JSON-object mode
 for the summary, embeds via the local Phase 1 pipeline on 8081, writes to cold,
 then promotes to hot. Every new memory is floored to `memory.NEW_MEMORY_FLOOR`
 first, so in practice all of them start hot and age out via the decay sweep.
@@ -30,7 +31,8 @@ Output ONLY a JSON object with this exact schema, no prose, no markdown:
   "topics":       [string],   // 1-4 short topic tags (e.g. "mom's birthday", "weekend plans")
   "instructions": [string],   // things Milo means to do or follow up on later (empty list if none)
   "learnings":    [string],   // concrete things worth remembering - about his friend, his life, or himself (empty list if none)
-  "score":        number      // 0.0-1.0 importance for long-term recall
+  "score":        number,     // 0.0-1.0 importance for long-term recall
+  "session_line": string      // what I did while I was awake this time, one or two short first-person sentences (e.g. "I read Sam's email and sent the route list back.")
 }
 
 Rules for `learnings` and `instructions`:
@@ -46,6 +48,8 @@ more slowly:
 - 0.4  - useful : light preferences, casual context
 - 0.1  - small talk, jokes, filler - fine to fade quickly
 
+`session_line` is a log line, not a memory: say what happened and what I did, using the "(What I did: ...)" notes, not what's worth remembering.
+
 Use empty arrays when nothing fits. Never invent details that weren't in the transcript."""
 
 
@@ -54,13 +58,17 @@ def _format_history(history: list[dict[str, str]]) -> str:
 
     Roles are labeled `assistant:` (Milo) and `user:` (his friend) - plain
     speaker turns for the summarizer, which rewrites them into Milo's own
-    first-person memories.
+    first-person memories. An assistant turn's tool trail (loop._append_assistant)
+    rides along as "(What I did: ...)", the same note the chat model sees, so the
+    session line can say what he actually did.
     """
     out: list[str] = []
     for turn in history:
         role = turn.get("role", "user")
         speaker = "assistant" if role == "assistant" else "user"
         content = (turn.get("content") or "").strip()
+        if turn.get("trail"):
+            content = f"{content}\n(What I did: {turn['trail']})".strip()
         if content:
             out.append(f"{speaker}: {content}")
     return "\n".join(out)
@@ -106,7 +114,7 @@ def _generate_summary(history: list[dict[str, str]]) -> dict[str, Any] | None:
                            "Output ONLY the JSON object matching the schema, nothing else.",
             })
         try:
-            obj = chat_once_json(messages)
+            obj = chat_once_json(messages, background=True)
         except json.JSONDecodeError as e:
             last_err = f"JSON parse error: {e.msg}"
             continue
@@ -116,6 +124,10 @@ def _generate_summary(history: list[dict[str, str]]) -> dict[str, Any] | None:
 
         normalized = _validate_summary(obj)
         if normalized is not None:
+            # Optional and never stored as memory: store_summary re-validates,
+            # which drops this key, so floor/decay/promote are untouched.
+            line = obj.get("session_line")
+            normalized["session_line"] = " ".join(line.split()) if isinstance(line, str) else ""
             return normalized
         last_err = "schema mismatch"
 
@@ -185,3 +197,24 @@ def summarize_and_store(history: list[dict[str, str]]) -> str | None:
         return None
 
     return store_summary(summary)
+
+
+def summarize_store_and_line(history: list[dict[str, str]]) -> tuple[str | None, str]:
+    """`summarize_and_store`, plus the session line from the same LLM call.
+
+    Returns (mem_id, session_line). The line is "" when there was nothing to
+    summarize or the call failed; the caller (sessions.close) then writes a
+    plain line from code. A failed memory write keeps the line: the log
+    shouldn't go blank because the embed server is down.
+    """
+    if len(history) < 2:
+        return None, ""
+    summary = _generate_summary(history)
+    if summary is None:
+        return None, ""
+    line = summary.get("session_line", "")
+    try:
+        return store_summary(summary), line
+    except Exception as e:
+        ui.warn(f"memory write failed: {type(e).__name__}: {e}")
+        return None, line
