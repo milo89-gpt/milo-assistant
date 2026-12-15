@@ -589,6 +589,19 @@ Memory can't help: it's written at sleep and read at startup. The fixes:
   ticked rather than added), so they survive sleep and restarts and stay with the
   task when it's done. Capped at `MAX_NOTES` (25), newest kept, and a repeated step
   is stored once.
+- **Plan first** (`plan_task(steps)`, #10): a task can hold an ordered plan of up to
+  `PLAN_MAX_STEPS` (12) steps (`steps.planned = 1`). Calling it again replaces only the
+  steps not done yet, so history is kept. `note_progress` ticks a plan step by number
+  ("2", "step 2") or by text that shares most of a step's words (`tools._match_step`;
+  ties go to the earliest unticked step); no match is kept as a note, as before, and
+  the `MAX_NOTES` cap trims notes only. The prompt shows only
+  `Plan: 2 of 6 done. Next: step 3, ...` (`tools.plan_line()`), never the list;
+  `/tasks` prints the whole thing. A turn that reaches round 2 with no plan gets
+  `loop.PLAN_NUDGE` appended to that round's continue nudge, once per task (a
+  `meta` row `plan_nudged:<id>`); it isn't a gate. A failed tool call counts against
+  the plan's next step (`steps.fails`); at `STEP_MAX_FAILS` (2) the tool result and
+  the continue nudge say "change the plan or ask", and a replan starts the count over.
+  The check-in between rounds carries `(My plan: 2 of 6 steps done.)`.
 - **Rounds** (task batching): while a task is set, a turn that runs out of steps
   keeps going instead of stopping, up to `TASK_BATCHES` (10) rounds of
   `MAX_TOOL_CALLS` steps, so 50 steps in one spoken turn. `MAX_TOOL_CALLS` itself was

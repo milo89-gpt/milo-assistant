@@ -17,8 +17,11 @@ plan before acting) hangs off it without a schema change:
   what was done. ``position`` orders the list; it is a REAL so a task can go in
   front of the others without renumbering.
 - ``steps``: a task's ordered steps, ``n`` from 1. ``done`` marks a ticked one.
+  ``planned`` marks a step of his plan (``plan_task``), as against a note of
+  something done; ``fails`` counts the failures while it was the next step.
 - ``meta``: small key/value state: the JSON migration flag, and ``set_task_id``,
-  the task ``set_task`` last made current (the one a later ``set_task`` rewords).
+  the task ``set_task`` last made current (the one a later ``set_task`` rewords),
+  and ``plan_nudged:<id>`` for a task already asked to write a plan.
 
 Closing a task with ``close`` needs a one-line result, and a task with unticked
 steps can't be closed without saying why. ``finish`` is the quiet close for code
@@ -79,6 +82,8 @@ CREATE TABLE IF NOT EXISTS steps (
     n       INTEGER NOT NULL,
     text    TEXT    NOT NULL,
     done    INTEGER NOT NULL DEFAULT 0,
+    planned INTEGER NOT NULL DEFAULT 0,
+    fails   INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (task_id, n)
 );
 CREATE TABLE IF NOT EXISTS meta (
@@ -143,6 +148,14 @@ def _migrate_json(conn: sqlite3.Connection) -> int | None:
     return len(items)
 
 
+def _add_step_columns(conn: sqlite3.Connection) -> None:
+    """A store made before plans has steps without ``planned`` and ``fails``."""
+    have = {r[1] for r in conn.execute("PRAGMA table_info(steps)")}
+    for col in ("planned", "fails"):
+        if col not in have:
+            conn.execute(f"ALTER TABLE steps ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
+
+
 def _init_schema() -> None:
     """Bootstrap the DB file once per *path* per process, like contacts.py: the
     smoke tests redirect DB_PATH, and a bool would hand the new path an empty file."""
@@ -156,10 +169,13 @@ def _init_schema() -> None:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")    # the prune below takes a task's steps with it
         conn.executescript(_SCHEMA)
+        _add_step_columns(conn)
         moved = _migrate_json(conn)
         cutoff = datetime.now(timezone.utc).timestamp() - KEEP_DONE_DAYS * 86400
         cutoff_iso = datetime.fromtimestamp(cutoff, timezone.utc).isoformat(timespec="seconds")
         conn.execute("DELETE FROM tasks WHERE status = 'done' AND closed_at < ?", (cutoff_iso,))
+        conn.execute("DELETE FROM meta WHERE key LIKE 'plan_nudged:%' AND CAST(substr(key, 13) "
+                     "AS INTEGER) NOT IN (SELECT id FROM tasks WHERE status <> 'done')")
         conn.commit()
     finally:
         conn.close()
@@ -193,7 +209,7 @@ def _row(conn: sqlite3.Connection, r: sqlite3.Row) -> dict[str, Any]:
     t = dict(r)
     t["blocked"] = t["status"] == "blocked"
     t["steps"] = [dict(s) for s in conn.execute(
-        "SELECT n, text, done FROM steps WHERE task_id = ? ORDER BY n", (t["id"],))]
+        "SELECT n, text, done, planned, fails FROM steps WHERE task_id = ? ORDER BY n", (t["id"],))]
     t["done"] = [s["text"] for s in t["steps"] if s["done"]]
     return t
 
@@ -352,16 +368,45 @@ def unblock(task_id: int) -> None:
 def add_steps(task_id: int, texts: Sequence[str]) -> None:
     """Planned steps, unticked, after any the task already has."""
     with _get_db() as conn:
-        n = conn.execute("SELECT COALESCE(MAX(n), 0) FROM steps WHERE task_id = ?",
-                         (task_id,)).fetchone()[0]
-        conn.executemany("INSERT INTO steps (task_id, n, text, done) VALUES (?, ?, ?, 0)",
-                         [(task_id, n + i, t) for i, t in enumerate(texts, 1)])
+        _append_planned(conn, task_id, texts)
+
+
+def _append_planned(conn: sqlite3.Connection, task_id: int, texts: Sequence[str]) -> None:
+    n = conn.execute("SELECT COALESCE(MAX(n), 0) FROM steps WHERE task_id = ?",
+                     (task_id,)).fetchone()[0]
+    conn.executemany("INSERT INTO steps (task_id, n, text, done, planned) VALUES (?, ?, ?, 0, 1)",
+                     [(task_id, n + i, t) for i, t in enumerate(texts, 1)])
+
+
+def replan(task_id: int, texts: Sequence[str]) -> None:
+    """A new plan: every step not done yet goes, `texts` follow the done ones.
+    What's done stays, so replanning never loses history."""
+    with _get_db() as conn:
+        conn.execute("DELETE FROM steps WHERE task_id = ? AND done = 0", (task_id,))
+        _append_planned(conn, task_id, texts)
+
+
+def tick(task_id: int, n: int) -> bool:
+    """Tick step `n`. False if it was already ticked (or isn't there)."""
+    with _get_db() as conn:
+        return conn.execute("UPDATE steps SET done = 1 WHERE task_id = ? AND n = ? AND done = 0",
+                            (task_id, n)).rowcount > 0
+
+
+def step_failed(task_id: int, n: int) -> int:
+    """One more failure on step `n`. Returns its count."""
+    with _get_db() as conn:
+        conn.execute("UPDATE steps SET fails = fails + 1 WHERE task_id = ? AND n = ?", (task_id, n))
+        r = conn.execute("SELECT fails FROM steps WHERE task_id = ? AND n = ?",
+                         (task_id, n)).fetchone()
+        return r["fails"] if r else 0
 
 
 def add_done_step(task_id: int, text: str, cap: int) -> list[str]:
     """Record a finished step (once), keep the newest `cap`, and return the
     task's finished steps in order. A planned step with the same text is
-    ticked rather than added again."""
+    ticked rather than added again. The cap counts notes only: a ticked plan
+    step is never trimmed, or the plan's count would go wrong."""
     with _get_db() as conn:
         ticked = conn.execute("UPDATE steps SET done = 1 WHERE task_id = ? AND text = ? "
                               "AND done = 0", (task_id, text)).rowcount
@@ -373,7 +418,8 @@ def add_done_step(task_id: int, text: str, cap: int) -> list[str]:
             conn.execute("INSERT INTO steps (task_id, n, text, done) VALUES (?, ?, ?, 1)",
                          (task_id, n, text))
             done = [r["n"] for r in conn.execute(
-                "SELECT n FROM steps WHERE task_id = ? AND done = 1 ORDER BY n", (task_id,))]
+                "SELECT n FROM steps WHERE task_id = ? AND done = 1 AND planned = 0 ORDER BY n",
+                (task_id,))]
             if len(done) > cap:
                 conn.executemany("DELETE FROM steps WHERE task_id = ? AND n = ?",
                                  [(task_id, n) for n in done[:len(done) - cap]])
