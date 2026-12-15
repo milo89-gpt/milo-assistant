@@ -196,7 +196,7 @@ def test_mail_turn_threads() -> None:
     results: list[str] = []
     seen_ctx: list = []
 
-    def fake_reply(nudge):
+    def fake_reply(nudge, **_kw):  # _mail_turn passes patient=True (#8)
         assert 'subject "Re: Routes"' in nudge, "nudge's reply subject not normalized"
         seen_ctx.append(tools._reply_ctx)
         send = tools._HANDLERS["send_email"]
@@ -247,7 +247,7 @@ def test_mail_turn_threads() -> None:
         assert [p.get_filename() for p in m.iter_attachments()] == ["routes.txt"]
 
         # A turn that blows up still clears the context.
-        def boom(nudge):
+        def boom(nudge, **_kw):
             raise RuntimeError("model fell over")
         loop.reply = boom
         try:
