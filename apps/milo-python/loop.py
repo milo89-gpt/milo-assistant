@@ -152,6 +152,7 @@ TOOL_LABEL_TEXTS: dict[str, str] = {
     "check_health": "Checking how I'm feeling.",
     "save_memory": "Saving a memory.",
     "web_search": "Searching the web.",
+    "read_page": "Reading the page.",
     "send_email": "Sending my email.",
     "read_email": "Checking my inbox.",
     "search_email": "Searching my inbox.",
