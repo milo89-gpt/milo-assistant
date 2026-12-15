@@ -176,8 +176,13 @@ r = tools._tool_set_task({"task": "", "result": "desktop sorted into 4 folders"}
 check("closed with a result", r == "Cleared. Nothing in progress." and tools.get_task() == "", r)
 check("the result is kept", tasks.recent_done()[0]["result"] == "desktop sorted into 4 folders")
 
-print("== the third strike stores a reason ==")
+print("== the third strike stores a reason (questions full: still a bare block) ==")
 tools._tool_add_task({"tasks": ["back up photos"]})
+# Since #12 the third strike parks a task on a question; with MAX_OPEN_QUESTIONS
+# already waiting it falls back to the block these checks were written for.
+fillers = [tasks.create(f"waiting job {i}") for i in range(tools.MAX_OPEN_QUESTIONS)]
+for f in fillers:
+    tasks.ask(f, "which one?")
 real = tools._HANDLERS.get("check_time")
 tools._HANDLERS["check_time"] = lambda a: 1 / 0
 tools.dispatch("check_time", {})
@@ -301,6 +306,23 @@ check("clear_tasks asks too, and leaves it open", "Before I call 'tidy the downl
       and tools.get_task() == "tidy the downloads folder", r)
 check("then clears", tools._tool_clear_tasks({"numbers": [1], "result": "listed it: 4 folders, no loose files"})
       == "Cleared 1. 0 left.")
+
+print("== ask when stuck ==")
+redirect()
+check("no task: nothing to park", tools._tool_ask_friend({"question": "which one?"}).startswith("No task"))
+tools._tool_set_task({"task": "pay the gas bill"})
+check("empty question refused", tools._tool_ask_friend({"question": " "}).startswith("Nothing asked"))
+r = tools._tool_ask_friend({"question": "Is it the March bill or the April one?"})
+check("ask_friend sets waiting", r.startswith("Parked 'pay the gas bill' until my friend answers. I ask it now")
+      and tasks.listed()[0]["status"] == "waiting" and tools.get_task() == "", r)
+check("/tasks shows it", "[waiting on my friend]" in tools.tasks_report()
+      and "asked: Is it the March bill or the April one?" in tools.tasks_report(), tools.tasks_report())
+check("a waiting task isn't struck", tools.fail_task("pay the gas bill") is False and tasks.listed()[0]["fails"] == 0)
+check("it survives a restart", (restart(), tasks.listed()[0]["waiting"])[1])
+check("questions built in code", tools._question_from("tidy", "no progress")
+      == "I've tried 'tidy' 3 times and I'm getting nowhere. What am I missing?"
+      and tools._question_from("tidy", "move_items failed: DocsError: Tidy is not a folder")
+      == "I couldn't move things 3 times on 'tidy': Tidy is not a folder. How should I go on?")
 
 print("== a store from before plans gets the new columns ==")
 d = redirect()

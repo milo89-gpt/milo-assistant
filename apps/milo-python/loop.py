@@ -149,6 +149,7 @@ TOOL_LABEL_TEXTS: dict[str, str] = {
     "clear_tasks": "Clearing my task list.",
     "note_progress": "Noting that's done.",
     "plan_task": "Planning it out.",
+    "ask_friend": "Asking my friend.",
     "unblock_task": "Unblocking a task.",
     "check_health": "Checking how I'm feeling.",
     "save_memory": "Saving a memory.",
@@ -340,6 +341,11 @@ MAIL_NUDGE = (
     "reply is verified sent, and it can span several rounds and quiet resumes. If I'm "
     "interrupted or run out of steps first, I'll pick it back up, so don't clear it "
     "early.)")
+# A mail that answers the question one of {name}'s jobs is parked on (#12).
+MAIL_ANSWER_NOTE = (
+    "\n(This email answers the question I asked {name} about '{task}'. That job is "
+    "current again with the answer on it: I carry on with it from my notes instead of "
+    "setting a new task, and reply to {name} with the result when it's done.)")
 
 # ------------------------------------------------------------------------- #
 # Meeting mode
@@ -1502,13 +1508,39 @@ def _can_resume(task: str, resumes: int, blocked: bool) -> bool:
     return bool(task) and resumes < MAX_RESUMES and not blocked
 
 
+def _say_aloud(text: str) -> None:
+    """A line of his own that code says, outside a turn (a parked task's question)."""
+    keys.interrupt.clear()
+    keys.speaking.set()
+    try:
+        speak_streaming(iter([text]))
+    except Exception as e:
+        ui.warn(f"tts failed: {type(e).__name__}: {e}")
+    finally:
+        ui.stream_end()
+        keys.speaking.clear()
+        keys.interrupt.clear()
+
+
 def _friend_turn(transcript: str) -> None:
-    """A turn his friend started. Speaking up resets the resume budget."""
+    """A turn his friend started. Speaking up resets the resume budget. If he
+    asked a question aloud this session and it's still open, this is the answer
+    (#12); otherwise a question still waiting on his friend is said first."""
     global _resumes, _resume_blocked
     _resumes = 0
     # Print current local time as a timestamp in the UI (not spoken)
     ui.note(f"[{datetime.now().strftime('%I:%M %p')}]")
+    raised = None
+    answered = tools.take_answer(transcript)
+    if answered:
+        ui.status(f"taken as the answer - back on '{answered}'")
+    else:
+        raised = tools.question_to_raise()
+        if raised:
+            _say_aloud(raised[1])
     go_sleep = reply(transcript)
+    if raised and _history and _history[-1]["role"] == "assistant":
+        _history[-1]["content"] = f"{raised[1]} {_history[-1]['content']}".strip()
     if go_sleep == "sleep":
         # Return to main()'s awake loop to trigger the sleep transition
         # But we are in a function called by main(), so we need to signal it.
@@ -1536,7 +1568,12 @@ def _resume_task() -> None:
             and (_resume_blocked or _resumes >= MAX_RESUMES)
             and tools.is_list_task(task)):
         if tools.fail_task(task):
-            ui.warn(f"stuck on '{task}' - blocked")
+            question = tools.take_strike_question()
+            ui.warn(f"stuck on '{task}' - " + ("parked with a question" if question else "blocked"))
+            if question and tools.friend_present:
+                _say_aloud(question)
+                if _history and _history[-1]["role"] == "assistant":
+                    _history[-1]["content"] = f"{_history[-1]['content']} {question}".strip()
         else:
             ui.status(f"stuck on '{task}' - strike {tools.strikes(task)} of {tools.TASK_MAX_FAILS}")
         _resumes, _resume_blocked = 0, not tools.get_task()
@@ -1570,12 +1607,18 @@ def _mail_turn(item: dict) -> None:
         ui.status("mail reply skipped - interrupted")
         return
     re_subject = subject if subject.lower().startswith("re:") else f"Re: {subject or 'your email'}"
-    parked = tools.park_tasks(f"email from {name}")   # his friend's tasks wait, kept
+    # A job of theirs parked on a question to them: this mail is the answer (#12).
+    answered = tools.take_email_answer(name, msg.get("body") or "")
+    parked = tools.park_tasks(f"email from {name}",   # his friend's tasks wait, kept
+                              keep=answered["id"] if answered else None)
+    nudge = MAIL_NUDGE.format(name=name, addr=msg.get("from_email", ""),
+                              subject=subject or "(no subject)",
+                              body=msg.get("body") or "(empty)",
+                              re_subject=re_subject)
+    if answered:
+        nudge += MAIL_ANSWER_NOTE.format(name=name, task=answered["text"])
     try:
-        reply(MAIL_NUDGE.format(name=name, addr=msg.get("from_email", ""),
-                                subject=subject or "(no subject)",
-                                body=msg.get("body") or "(empty)",
-                                re_subject=re_subject))
+        reply(nudge)
     finally:
         tools.unpark_tasks(parked)   # unfinished email task stays current; else the friend's is back
         # Mail isn't the friend speaking, so the resume budget starts over; a turn
@@ -1589,6 +1632,7 @@ def _on_sleep_or_exit() -> None:
     global _history, _resumes, _resume_blocked, _seeded_task
     _resumes, _resume_blocked = 0, False
     _seeded_task = ""   # the task itself stays: it and its steps survive sleep (tasks.db)
+    tools.forget_asked()   # an unanswered question is asked again next wake
     if not _history:
         return
     if not _MEMORY_OK:
@@ -2602,7 +2646,9 @@ def main() -> int:
                 # Something already waiting (a half-typed line, queued mail) goes
                 # first; his friend jumps in mid-turn with Space or Enter.
                 resuming = _can_resume(tools.get_task(), _resumes, _resume_blocked)
-                if resuming and not keys.busy() and mailwatch.inbox.empty():
+                # He just asked his friend something: listen once before going on.
+                listen_first = tools.take_just_asked()
+                if resuming and not listen_first and not keys.busy() and mailwatch.inbox.empty():
                     _resume_task()
                     continue
                 ui.status(f"listening - {_awake_timeout_s:.0f}s to sleep")
