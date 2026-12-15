@@ -107,11 +107,42 @@ CONNECT_TIMEOUT_S = 3       # remote connect timeout: a dead network falls back 
 # waits. loop.reply() clears it via new_turn(), so every turn tries Groq again.
 _fallback_turn = False
 
+# --- Patient turns (#8) -------------------------------------------------------
+# In conversation silence is worse than a weaker answer, so a 429 gets the short
+# RETRY_WAIT_CAP_S wait and then the local fallback. In a task that is a quality
+# cliff: Groq's per-minute token window closes within a couple of steps and the
+# rest of the job runs on the small local model. A *patient* turn waits out a
+# per-minute Retry-After up to TASK_WAIT_CAP_S and retries the same model. A
+# per-day limit is never waited on (see _is_daily_limit).
+TASK_WAIT_CAP_S = 60.0      # longest single rate-limit wait in a patient turn
+WAIT_SLICE_S = 0.2          # a wait checks should_stop this often
+# Session-wide switch: a scheduled or quiet session (#3, #7) sets this True and
+# every turn is patient, whatever new_turn() is passed.
+PATIENT = False
+_patient_turn = False
+_should_stop = None         # callable -> bool; True ends a rate-limit wait early
 
-def new_turn() -> None:
-    """Start a turn on the primary endpoint again."""
-    global _fallback_turn
+
+class WaitInterrupted(requests.RequestException):
+    """A rate-limit wait was cut short by should_stop (Space or Enter).
+
+    Raised before any byte of a reply is read, and never sent to the fallback:
+    his friend asked Milo to stop, not to answer on another model.
+    """
+
+
+def new_turn(patient: bool = False, should_stop=None) -> None:
+    """Start a turn on the primary endpoint again.
+
+    ``patient`` (or the session-wide PATIENT) waits out per-minute rate limits
+    instead of falling back; the loop sets it for a task's later rounds, resume
+    turns and mail turns. ``should_stop`` is a no-argument callable polled during
+    any retry wait (the loop passes keys.interrupt.is_set; llm can't import keys).
+    """
+    global _fallback_turn, _patient_turn, _should_stop
     _fallback_turn = False
+    _patient_turn = bool(patient or PATIENT)
+    _should_stop = should_stop
 
 
 def set_model(base_url: str, model: str, reasoning: bool) -> None:
@@ -230,9 +261,10 @@ def warm_fallback(system: str, tools: list) -> None:
 
 def _fail_reason(e: Exception) -> str:
     """One short phrase for why a request failed, for the fallback warning."""
-    code = getattr(getattr(e, "response", None), "status_code", None)
+    resp = getattr(e, "response", None)
+    code = getattr(resp, "status_code", None)
     if code == 429:
-        return "429 rate limited"
+        return "429 daily limit reached" if _is_daily_limit(resp) else "429 rate limited"
     if code in (401, 403):
         return f"{code} unauthorized"
     if code:
@@ -270,7 +302,8 @@ def _reasoning_params(base_url: str) -> dict:
     return {"reasoning_effort": "low", "reasoning_format": "hidden"}
 
 
-def _retry_wait_s(resp: requests.Response, attempt: int) -> float:
+def _retry_wait_s(resp: requests.Response, attempt: int, *,
+                  patient: bool = False) -> float | None:
     """How long to wait before re-POSTing, in seconds.
 
     Prefers the server's own `Retry-After` (Groq sends fractional seconds on a
@@ -279,6 +312,9 @@ def _retry_wait_s(resp: requests.Response, attempt: int) -> float:
     Falls back to a linear `RETRY_WAIT_S * attempt` when the header is missing or
     unparseable, and clamps to RETRY_WAIT_CAP_S either way -- an honest but large
     Retry-After would otherwise leave Milo silent for a minute.
+
+    A patient turn (a task) honors the server's wait up to TASK_WAIT_CAP_S. If the
+    server asks for longer than that, returns None: don't wait at all, fall back.
     """
     raw = resp.headers.get("Retry-After")
     wait = RETRY_WAIT_S * attempt
@@ -287,7 +323,43 @@ def _retry_wait_s(resp: requests.Response, attempt: int) -> float:
             wait = float(str(raw).strip())
         except ValueError:
             pass  # HTTP-date form; not worth parsing, the fallback is fine
+    if patient:
+        return None if wait > TASK_WAIT_CAP_S else max(0.0, wait)
     return max(0.0, min(wait, RETRY_WAIT_CAP_S))
+
+
+# Groq's 429 body names the window that closed, e.g. "... on tokens per day (TPD):
+# Limit 200000 ...". Per-minute windows reopen within a minute; per-day ones don't.
+_DAILY_LIMIT_MARKERS = ("per day", "(tpd)", "(rpd)")
+
+
+def _is_daily_limit(resp) -> bool:
+    """Whether a 429 is Groq's per-day cap rather than a per-minute window.
+
+    Matches on the body text, kept here alone so it's one edit when Groq rewords
+    it. Never raises: an unreadable body reads as per-minute (today's path).
+    """
+    try:
+        text = (resp.text or "").lower()
+    except Exception:
+        return False
+    return any(m in text for m in _DAILY_LIMIT_MARKERS)
+
+
+def _wait(seconds: float) -> bool:
+    """Sleep `seconds` in WAIT_SLICE_S slices; True if should_stop cut it short.
+
+    Counts the slices slept rather than reading the clock, so a faked
+    time.sleep in the smoke test still ends the loop.
+    """
+    left = seconds
+    while left > 0:
+        if _should_stop is not None and _should_stop():
+            return True
+        step = min(WAIT_SLICE_S, left)
+        time.sleep(step)
+        left -= step
+    return _should_stop is not None and bool(_should_stop())
 
 
 def _post(payload: dict, *, stream: bool = False,
@@ -305,6 +377,8 @@ def _post(payload: dict, *, stream: bool = False,
     if not (fallback and _fallback_turn):
         try:
             return _post_to(BASE_URL, payload, stream=stream, timeout=timeout)
+        except WaitInterrupted:
+            raise  # he was told to stop, not to answer on another model
         except requests.RequestException as e:
             if not fallback:
                 raise
@@ -335,6 +409,10 @@ def _post_to(base_url: str, payload: dict, *, stream: bool, timeout: float,
     payload = {**payload, **_reasoning_params(base_url)}
     if _is_remote(base_url):
         timeout = (CONNECT_TIMEOUT_S, timeout)
+    # Patience and the daily-cap check are measured on Groq only; Wiro keeps
+    # today's path (no Retry-After behaviour measured there).
+    groq = _is_remote(base_url) and not _is_wiro(base_url)
+    patient = _patient_turn and groq
     for attempt in range(1, attempts + 1):
         # This is the single funnel for both request paths (stream_chat and
         # chat_once_json), so it's the only place the counters need touching.
@@ -347,7 +425,11 @@ def _post_to(base_url: str, payload: dict, *, stream: bool, timeout: float,
             raise
         if r.status_code == 429:
             counters.bump(counters.LLM_RATE_LIMIT)
-        if r.status_code not in RETRY_STATUSES or attempt == attempts:
+        wait = None
+        if (r.status_code in RETRY_STATUSES and attempt < attempts
+                and not (groq and r.status_code == 429 and _is_daily_limit(r))):
+            wait = _retry_wait_s(r, attempt, patient=patient)
+        if wait is None:  # not retryable, last try, a daily cap, or too long to wait
             try:
                 r.raise_for_status()
             except requests.HTTPError:
@@ -355,14 +437,18 @@ def _post_to(base_url: str, payload: dict, *, stream: bool, timeout: float,
                 raise
             return r
         counters.bump(counters.LLM_RETRY)
-        wait = _retry_wait_s(r, attempt)
-        ui.note(f"llm: {r.status_code} from the chat endpoint - retrying in "
-              f"{wait:.1f}s (attempt {attempt}/{attempts})")
+        if patient and r.status_code == 429:
+            counters.bump(counters.LLM_RATE_WAIT)
+            ui.status(f"waiting {wait:.0f}s for the rate limit")
+        else:
+            ui.note(f"llm: {r.status_code} from the chat endpoint - retrying in "
+                  f"{wait:.1f}s (attempt {attempt}/{attempts})")
         try:
             r.close()  # release the pooled connection before sleeping on it
         except Exception:
             pass  # best-effort cleanup; never fail a retry over it
-        time.sleep(wait)
+        if _wait(wait):
+            raise WaitInterrupted("rate-limit wait interrupted", response=r)
     raise AssertionError("unreachable: the final attempt always returns or raises")
 
 

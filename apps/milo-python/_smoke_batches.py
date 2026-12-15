@@ -30,6 +30,7 @@ def check(label: str, cond: bool, detail: object = "") -> None:
 calls: list[dict] = []        # one per stream_chat call: messages + whether tools were offered
 dispatched: list[str] = []
 new_turns = [0]
+patient_rounds: list[bool] = []   # the patient flag each round's new_turn got (#8)
 # script(call_index, tools_offered) -> (tool name, args) for a tool pass
 script = [lambda i, offered: ("check_time", {})]
 dispatch_result = ["ok"]
@@ -64,8 +65,9 @@ def fake_dispatch(name, args):
     return dispatch_result[0]
 
 
-def fake_new_turn():
+def fake_new_turn(patient=False, should_stop=None):
     new_turns[0] += 1
+    patient_rounds.append(patient)
 
 
 loop.stream_chat = fake_stream_chat
@@ -87,6 +89,7 @@ def reset(task: str = "") -> None:
     calls.clear()
     dispatched.clear()
     new_turns[0] = 0
+    patient_rounds.clear()
     loop._history.clear()
     tools.set_task_text(task)
     loop.keys.interrupt.clear()
@@ -112,6 +115,7 @@ loop._reply("check the time twenty times")
 check("dispatches", len(dispatched) == B * N, len(dispatched))
 check("stream calls", len(calls) == B * (N + 1), len(calls))
 check("new_turn per round", new_turns[0] == B - 1, new_turns[0])
+check("later rounds wait out rate limits", patient_rounds == [True] * (B - 1), patient_rounds)
 check("one history pair", [m["role"] for m in loop._history] == ["user", "assistant"],
       loop._history)
 check("all check-ins recorded", loop._history[1]["content"].count("Round done.") == B,

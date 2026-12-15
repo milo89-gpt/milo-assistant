@@ -1055,13 +1055,17 @@ def _fmt_args(raw: str) -> str:
     return out if len(out) <= 60 else out[:59] + "…"
 
 
-def reply(transcript: str, *, resume: bool = False) -> str | None:
+def reply(transcript: str, *, resume: bool = False, patient: bool = False) -> str | None:
     """One spoken turn, timed end to end. ``resume`` is a turn Milo starts on
-    his own to keep working on a set task (see MAX_RESUMES). Returns "sleep"
-    if the turn requested to go to sleep, otherwise None."""
+    his own to keep working on a set task (see MAX_RESUMES). ``patient`` (and
+    every resume) waits out Groq's per-minute rate limits instead of falling
+    back to local (llm.new_turn). Returns "sleep" if the turn requested to go to
+    sleep, otherwise None."""
     global _resuming, _turn_interrupted
     t0 = time.monotonic()
-    llm.new_turn()  # every turn tries Groq first, even if the last fell back
+    # Every turn tries Groq first, even if the last fell back. Space or Enter
+    # (keys.interrupt) ends a rate-limit wait at once.
+    llm.new_turn(patient=resume or patient, should_stop=keys.interrupt.is_set)
     # Space only interrupts while this is set; typed keys are buffered but not
     # drawn while it's set, so they can't splice into Milo's sentence.
     keys.interrupt.clear()
@@ -1411,7 +1415,9 @@ def _reply(transcript: str) -> None:
         budget_used = free_used = empty_retries = 0
         batch_calls = batch_failed = 0
         messages = _batch_messages(said, _run_log)
-        llm.new_turn()  # each round tries Groq again; fallback is sticky per turn
+        # Each round tries Groq again (fallback is sticky per turn). A second
+        # round is a task, so it waits out a per-minute rate limit (#8).
+        llm.new_turn(patient=True, should_stop=keys.interrupt.is_set)
         ui.status(f"still working - round {batch} of {TASK_BATCHES}")
 
     for turn_i in itertools.count():
@@ -1459,6 +1465,10 @@ def _reply(transcript: str) -> None:
 
         try:
             speak_streaming(gen(), spoken)
+        except llm.WaitInterrupted:
+            # Space or Enter during a rate-limit wait: nothing was streamed yet.
+            _record_interrupted(spoken, trail)
+            return
         except requests.RequestException as e:
             ui.error(f"llm error: {e}",
                      f"endpoint: {llm.BASE_URL}",
@@ -1748,7 +1758,7 @@ def _mail_turn(item: dict) -> None:
         reply(MAIL_NUDGE.format(name=name, addr=msg.get("from_email", ""),
                                 subject=subject or "(no subject)",
                                 body=msg.get("body") or "(empty)",
-                                re_subject=re_subject))
+                                re_subject=re_subject), patient=True)
     finally:
         tools.set_reply_context(None)
         tools.pause_list(False)

@@ -150,7 +150,15 @@ def test_render_healthy() -> None:
     check("40 memories top of mind" in out, "hot count pluralizes correctly")
     check("115 in deep storage" in out, "cold count renders")
     check("no graphics card" in out.lower(), "states the no-GPU fact honestly")
+    check("rate limit" not in out.split("Activity:")[1].split("\n")[0],
+          "no rate-limit waits, no Activity tail")
     _assert_speakable(out, "healthy")
+    snap = healthy()
+    snap["stats"]["llm_rate_wait"] = 2
+    waited = health.render(snap)
+    check("waited out 2 rate limits mid-task" in waited.split("Activity:")[1].split("\n")[0],
+          "rate-limit waits show in the Activity line (#8)")
+    _assert_speakable(waited, "healthy with rate-limit waits")
 
 
 def test_render_degraded() -> None:
