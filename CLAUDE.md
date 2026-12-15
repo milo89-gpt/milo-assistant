@@ -1630,16 +1630,26 @@ forgotten (it drains into cold, where `recall` can pull it back).
   `127.0.0.1:8081` (OpenAI-compatible `/v1/embeddings`, 768-dim). Picked over
   Ollama to avoid a second model-server dependency. **Still fully local** — the
   Groq switch covers chat inference only, not embeddings.
-  - ⚠️ **Known quality gap, not yet fixed**: `memory.embed()` sends raw text with
-    no task prefix. nomic-embed-text v1.5 is trained to expect
-    `search_document: ` on stored text and `search_query: ` on queries, and
-    asymmetric question→statement matching degrades badly without them. Measured:
-    a cold row whose text is *about* KittenTTS does not appear in the top 10 for
-    "what does Milo use for text-to-speech?", while a statement-shaped query
-    matches it at rank 1. This likely makes the `recall` tool much weaker than it
-    should be. Fixing it means adding the prefixes **and re-embedding every
-    existing row** (~115 cold + ~26 hot), so it's a deliberate follow-up, not a
-    drive-by change.
+  - **Task prefixes, versioned.** nomic-embed-text v1.5 expects
+    `search_document: ` on stored text and `search_query: ` on queries; without
+    them a question barely matches the statement that answers it (measured: a
+    KittenTTS memory was outside the top 10 for "what does Milo use for
+    text-to-speech?", while a statement-shaped query found it at rank 1).
+    `memory.embed(text, kind="document"|"query")` adds the prefix itself, but only
+    when `meta.embed_version` says 2 (`memory.EMBED_VERSION`). A store whose
+    vectors predate the stamp reads as 1 and keeps the raw form on both sides, so
+    it never mixes forms. An empty store starts at 2. `_query` makes its own query
+    vector (Chroma's `query_texts` would embed it as a document), so `recall` and
+    `/memory <words>` both search in the query form.
+  - **`_reindex_embeddings.py`** moves a store to the current form: run with Milo
+    stopped and the embed server up. Dry run by default (re-embeds in memory,
+    prints before/after ranks for sample questions, changes nothing); `--apply`
+    backs up `memory.db` and `chroma/` to `data/backup-reindex-<stamp>/`, rewrites
+    only the vectors (`update` with embeddings, so text and metadata are never
+    copied), checks ids/text/metadata/SQLite rows are identical, then sets the
+    stamp last. A future embedding-model change is a bump of `EMBED_VERSION` and a
+    re-run. Smoke: `_smoke_memory.py` (offline, temp dir, fake nomic server;
+    `MILO_SMOKE_REAL_EMBED=1` runs it against the real one).
 
 **Thresholds and knobs** (in `memory.py`):
 
