@@ -48,6 +48,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 import sqlite3
 import uuid
 from collections.abc import Callable
@@ -283,6 +284,110 @@ PBI_DEFAULT_LIMIT = 10      # the server's own default is 50 full records
 PBI_MAX_CHARS = 6000        # ~1.5k tokens; results ship to the chat model
 PBI_TIMEOUT = (3, 20)
 
+# Tool groups (#9). Only core ships on every request; another group ships once
+# the job needs it: picked from what was said (pick_groups) or turned on by him
+# with use_tools. Adding a tool to a group is one line: its name below. A tool
+# listed in no group is core, so a new tool is never hidden by a missing line
+# here - it only costs tokens on every request until it's given a group.
+CORE = "core"
+TOOL_GROUPS: dict[str, tuple[str, ...]] = {
+    CORE: ("recall", "check_time", "set_task", "add_task", "clear_tasks", "note_progress",
+           "unblock_task", "sleep", "save_memory", "quick_search", "read_skill", "use_tools"),
+    "mail": ("send_email", "read_email", "search_email"),
+    "files": ("create_doc", "check_files", "read_file", "append_to_doc", "create_folder",
+              "move_items", "rename_items", "remove_folder"),
+    "contacts": ("find_contact", "list_contacts", "add_contact", "edit_contact"),
+    "skills": ("write_skill", "undo_skill", "run_script"),
+    "business": ("pbi_mcp",),
+    "health": ("check_health",),
+}
+# One line each, shown to him in use_tools' description: that's how he knows
+# what he can turn on.
+GROUP_HELP: dict[str, str] = {
+    "mail": "read, search, send email",
+    "files": "documents folder: read, write, move, rename",
+    "contacts": "people's details",
+    "skills": "write skills, run their scripts",
+    "business": "Poop Busters data",
+    "health": "your own vitals",
+}
+# Words that bring a group in; each also matches with s/es/d/ed/ing on the end.
+# Lean generous: an extra group costs a few hundred tokens, a missing one a step.
+# A contact's first name (capitalized, as a transcript writes it) brings in
+# contacts, and a tool's own name in the text brings in its group.
+GROUP_WORDS: dict[str, str] = {
+    "mail": "email e-mail mail gmail inbox unread reply respond send sent forward "
+            "message wrote cc subject",
+    "files": "file folder document doc docs desktop download note list sheet "
+             "spreadsheet report pdf txt markdown attach attachment write save organize "
+             "organise tidy sort move rename",
+    "contacts": "contact phone number address email e-mail send forward reply tell ask "
+                "text call who",
+    "skills": "skill script browse browser website site url link webpage automate "
+              "automation teach undo background",
+    "business": "poop busters pbi business customer client route scooper lead visit "
+                "revenue margin wage staff worker employee cycle zip yard invoice sales "
+                "profit",
+    "health": "feel feeling felt health healthy vitals cpu disk ram slow lag laggy broken "
+              "sick ears hear mic microphone server network wifi internet battery "
+              "diagnostic diagnostics glitch crash wrong",
+}
+_GROUP_RE = {g: re.compile(r"\b(?:" + "|".join(re.escape(w) for w in words.split())
+                           + r")(?:s|es|d|ed|ing)?\b")
+             for g, words in GROUP_WORDS.items()}
+_GROUP_OF = {name: g for g, names in TOOL_GROUPS.items() for name in names}
+_active_groups: set[str] = set()   # on for this job; cleared with the task or at sleep
+
+
+def group_of(name: str) -> str:
+    """A tool's group; a tool in no group is core."""
+    return _GROUP_OF.get(name, CORE)
+
+
+def schema_for(groups: Any = ()) -> list[dict[str, Any]]:
+    """Core plus `groups`, in TOOLS_SCHEMA's own order: llama-server reuses its
+    cached prompt only while the tool block is byte-identical."""
+    on = {CORE, *groups}
+    return [t for t in TOOLS_SCHEMA if group_of(t["function"]["name"]) in on]
+
+
+def _contact_first_names() -> set[str]:
+    try:
+        names = {(c.get("name") or "").split()[0] for c in contacts.list_all()
+                 if (c.get("name") or "").split()}
+    except Exception:
+        return set()   # a broken contact book must never stop a turn
+    return {n for n in names if len(n) > 1}
+
+
+def pick_groups(text: str) -> set[str]:
+    """The groups a request needs, from plain word matching - no model call."""
+    low = (text or "").lower()
+    picked = {g for g, rx in _GROUP_RE.items() if rx.search(low)}
+    picked |= {group_of(n) for n in re.findall(r"\b[a-z]+_[a-z_]+\b", low) if n in _GROUP_OF}
+    if any(re.search(rf"\b{re.escape(n)}\b", text or "") for n in _contact_first_names()):
+        picked.add("contacts")
+    picked.discard(CORE)
+    return picked
+
+
+def active_groups() -> frozenset[str]:
+    return frozenset(_active_groups)
+
+
+def reset_groups() -> None:
+    _active_groups.clear()
+
+
+def open_groups(said: str, *, new_job: bool) -> frozenset[str]:
+    """Groups for this turn. They stick for the job: a new request with no task
+    set starts from core, otherwise what's on stays on and the words add to it."""
+    if new_job and not get_task():
+        _active_groups.clear()
+    _active_groups.update(pick_groups(f"{said}\n{get_task()}"))
+    return active_groups()
+
+
 TOOLS_SCHEMA: list[dict[str, Any]] = [
     # Every token here ships with every chat request (~73% of the prompt
     # before the trim), so descriptions carry only what changes the model's
@@ -427,6 +532,11 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     _fn("read_skill",
         "Read one of your skills before following it. Free: doesn't use up a step.",
         {"name": _s("The skill's name from your list.")}, ["name"]),
+    _fn("use_tools",
+        "Turn on more tools for this job, until the task is cleared. Free: doesn't "
+        "use up a step. Groups: "
+        + "; ".join(f"{g} ({h})" for g, h in GROUP_HELP.items()) + ".",
+        {"groups": _a("Group names from the list.")}, ["groups"]),
     _fn("write_skill",
         "Save a skill for yourself, or replace one (the old version is kept for "
         "undo_skill). Read the writing-skills skill first if you have it.",
@@ -1508,6 +1618,23 @@ def _tool_read_skill(args: dict[str, Any]) -> str:
     return skills.read(args.get("name"))
 
 
+def _tool_use_tools(args: dict[str, Any]) -> str:
+    raw = args.get("groups")
+    raw = raw if isinstance(raw, list) else str(raw or "").replace(",", " ").split()
+    want = {str(g).strip().lower() for g in raw if str(g).strip()}
+    known = want & GROUP_HELP.keys()
+    unknown = sorted(want - known)
+    new = sorted(known - _active_groups)
+    _active_groups.update(known)
+    if not known:
+        return f"There's no such group. I have: {', '.join(GROUP_HELP)}."
+    out = (f"Turned on {', '.join(new)}. " if new else "Already on. ") + \
+        "Those tools are mine from my next step."
+    if unknown:
+        out += f" No group called {', '.join(unknown)}."
+    return out
+
+
 def _tool_write_skill(args: dict[str, Any]) -> str:
     scripts = args.get("scripts") or None
     if isinstance(scripts, list):
@@ -1624,15 +1751,16 @@ _HANDLERS = {
     "add_contact": _contacts_safe(_tool_add_contact),
     "edit_contact": _contacts_safe(_tool_edit_contact),
     "read_skill": _skills_safe(_tool_read_skill),
+    "use_tools": _tool_use_tools,
     "write_skill": _skills_safe(_tool_write_skill),
     "undo_skill": _skills_safe(_tool_undo_skill),
     "run_script": _skills_safe(_tool_run_script),
     "pbi_mcp": _tool_pbi_mcp,
 }
 
-# read_skill doesn't spend a step of MAX_TOOL_CALLS; loop._reply bounds it
-# separately with FREE_SKILL_READS.
-FREE_TOOLS = frozenset({"read_skill"})
+# read_skill and use_tools don't spend a step of MAX_TOOL_CALLS; loop._reply
+# bounds them separately with FREE_SKILL_READS.
+FREE_TOOLS = frozenset({"read_skill", "use_tools"})
 
 
 def dispatch(name: str, args: Any) -> str:
