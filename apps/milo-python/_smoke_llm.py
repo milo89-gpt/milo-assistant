@@ -16,11 +16,13 @@ Checks the things the Groq switch can break:
     4. streamed tool calls still accumulate into a name + valid JSON arguments
     5. forced-JSON mode still yields a parseable object (memory writer path)
 
-Check 1 monkeypatches `llm.requests.post` and makes no network call; the rest
-hit the live endpoint.
+Checks 1 and the home-network, 30B-fallback, background-model and prompt-prefix
+checks monkeypatch `llm.requests.post` and make no network call; the rest hit
+the live endpoint.
 """
 from __future__ import annotations
 
+import io
 import json
 import sys
 
@@ -119,6 +121,139 @@ def _check_retry() -> None:
         llm.FALLBACK_BASE_URL = real_fallback
 
 
+def _check_patient_wait() -> None:
+    """Offline: in a task (patient) a per-minute 429 is waited out on Groq.
+
+    A fake clock stands in for time.sleep: Groq answers 429 until 20 faked
+    seconds have passed, then 200. Patient mode waits the whole Retry-After and
+    stays on Groq; conversation (impatient) still caps at RETRY_WAIT_CAP_S and
+    falls back to local. A per-day 429 is never waited on, and a stop signal
+    during the wait ends it at once without touching the fallback.
+    """
+    print("\n[smoke] -- patient rate-limit wait (offline) --")
+    real = (llm.requests.post, llm.time.sleep, llm.BASE_URL, llm.FALLBACK_BASE_URL,
+            llm.RETRY_WAIT_CAP_S, llm.ui.warn, llm.ui.status)
+    llm.BASE_URL = "https://groq.invalid/openai/v1"
+    llm.FALLBACK_BASE_URL = "http://127.0.0.1:8080/v1"
+    llm.RETRY_WAIT_CAP_S = 8.0
+    clock = [0.0]
+    urls: list[str] = []
+    warns: list[str] = []
+    statuses: list[str] = []
+    daily_body = {"error": {"message": "Rate limit reached for model `openai/gpt-oss-120b` "
+                            "on tokens per day (TPD): Limit 200000, Used 199500, "
+                            "Requested 3700. Please try again in 7m3.5s.",
+                            "type": "tokens", "code": "rate_limit_exceeded"}}
+
+    def fake_sleep(s: float) -> None:
+        clock[0] += s
+
+    def per_minute(url, **kw):
+        """429 with Retry-After: 20 until the fake clock reaches 20 s."""
+        urls.append(url)
+        if "groq" in url and clock[0] < 20.0:
+            return _fake_response(429, retry_after="20", body={"error": {
+                "message": "Rate limit reached ... on tokens per minute (TPM)"}})
+        return _fake_response(200, body={"ok": True})
+
+    def per_day(url, **kw):
+        urls.append(url)
+        if "groq" in url:
+            return _fake_response(429, retry_after="20", body=daily_body)
+        return _fake_response(200, body={"ok": True})
+
+    def too_long(url, **kw):
+        urls.append(url)
+        if "groq" in url:
+            return _fake_response(429, retry_after=str(llm.TASK_WAIT_CAP_S + 30),
+                                  body={"ok": True})
+        return _fake_response(200, body={"ok": True})
+
+    def reset() -> None:
+        clock[0] = 0.0
+        urls.clear()
+        warns.clear()
+        statuses.clear()
+
+    groq = "https://groq.invalid/openai/v1/chat/completions"
+    local = "http://127.0.0.1:8080/v1/chat/completions"
+    try:
+        llm.time.sleep = fake_sleep
+        llm.ui.warn = lambda t: (warns.append(t), real[5](t))
+        llm.ui.status = lambda t: (statuses.append(t), real[6](t))
+
+        # patient mode retries Groq after a 20 s Retry-After
+        reset()
+        llm.requests.post = per_minute
+        llm.new_turn(patient=True)
+        waits0 = llm.counters.get(llm.counters.LLM_RATE_WAIT)
+        r = llm._post({"model": "m"})
+        assert r.status_code == 200
+        assert urls == [groq, groq], f"patient must stay on groq, got {urls}"
+        assert abs(clock[0] - 20.0) < 0.01, f"expected a 20 s wait, slept {clock[0]:.2f}"
+        assert any("waiting 20s for the rate limit" in s for s in statuses), statuses
+        assert llm.counters.get(llm.counters.LLM_RATE_WAIT) == waits0 + 1, \
+            "a patient wait must be counted for check_health"
+        print(f"[smoke] patient: waited {clock[0]:.0f}s, retried groq, no fallback")
+
+        # impatient (conversation) with the same header: 8 s cap, then local
+        reset()
+        llm.new_turn()
+        r = llm._post({"model": "m"})
+        assert r.status_code == 200
+        assert urls == [groq] * llm.RETRY_ATTEMPTS + [local], urls
+        assert abs(clock[0] - llm.RETRY_WAIT_CAP_S) < 0.01, clock[0]
+        print(f"[smoke] impatient: capped at {clock[0]:.0f}s, then local")
+
+        # patient, but the server asks for longer than TASK_WAIT_CAP_S: no wait, local
+        reset()
+        llm.requests.post = too_long
+        llm.new_turn(patient=True)
+        llm._post({"model": "m"})
+        assert urls == [groq, local] and clock[0] == 0.0, (urls, clock[0])
+        print("[smoke] patient: a wait past TASK_WAIT_CAP_S falls back at once")
+
+        # a per-day 429 falls back at once in both modes, with one status line
+        llm.requests.post = per_day
+        for patient in (True, False):
+            reset()
+            llm.new_turn(patient=patient)
+            r = llm._post({"model": "m"})
+            assert r.status_code == 200
+            assert urls == [groq, local], f"patient={patient}: {urls}"
+            assert clock[0] == 0.0, f"a daily cap must not be waited on ({clock[0]}s)"
+            assert len(warns) == 1 and "daily" in warns[0], warns
+        print(f"[smoke] daily cap: straight to local in both modes ({warns[0]!r})")
+
+        # a stop signal during the wait returns promptly, without the fallback
+        reset()
+        llm.requests.post = per_minute
+        llm.new_turn(patient=True, should_stop=lambda: clock[0] >= 1.0)
+        try:
+            llm._post({"model": "m"})
+        except llm.WaitInterrupted:
+            pass
+        else:
+            raise AssertionError("a stop during the wait must raise WaitInterrupted")
+        assert clock[0] < 1.5, f"the wait must end promptly, slept {clock[0]:.2f}s"
+        assert urls == [groq], f"an interrupted wait must not retry or fall back: {urls}"
+        print(f"[smoke] stop during the wait ended it after {clock[0]:.1f}s")
+
+        # a scheduled / quiet session turns patience on for every turn
+        reset()
+        llm.PATIENT = True
+        llm.new_turn()
+        r = llm._post({"model": "m"})
+        assert urls == [groq, groq] and r.status_code == 200, urls
+        print("[smoke] llm.PATIENT makes every turn patient")
+    finally:
+        (llm.requests.post, llm.time.sleep, llm.BASE_URL, llm.FALLBACK_BASE_URL,
+         llm.RETRY_WAIT_CAP_S, llm.ui.warn, llm.ui.status) = real
+        if hasattr(llm, "PATIENT"):
+            llm.PATIENT = False
+        llm.new_turn()
+
+
 def _check_fallback() -> None:
     """Offline: Groq fails twice -> local llama-server, sticky for the turn."""
     print("\n[smoke] -- fallback to local (offline) --")
@@ -162,6 +297,210 @@ def _check_fallback() -> None:
         llm.RETRY_WAIT_S, llm.RETRY_WAIT_CAP_S = real_wait, 8.0
         llm.FALLBACK_BASE_URL, llm.BASE_URL = real_fb, real_base
         llm.new_turn()
+
+_HOME = "http://192.168.1.20:8080/v1"
+
+
+def _check_home_network() -> None:
+    """Offline: a model on the home network is local - no key, no Groq-only params."""
+    print("\n[smoke] -- home network counts as local (offline) --")
+    import socket
+    real_post, real_key, real_gai = llm.requests.post, llm.API_KEY, socket.getaddrinfo
+    seen: list[tuple[str, dict]] = []
+
+    def no_dns(*a, **kw):
+        raise AssertionError("the local/remote decision must not do DNS")
+
+    def fake(url, **kw):
+        seen.append((url, kw))
+        return _fake_response(200, body={"ok": True})
+
+    try:
+        socket.getaddrinfo = no_dns
+        for host in ("127.0.0.1", "localhost", "10.0.0.5", "172.16.0.1", "172.31.255.254",
+                     "192.168.1.20", "milo-box.local", "Milos-Mac.local.", "fd12::1"):
+            assert llm._is_local_host(host), f"{host} should be local"
+        for host in ("172.32.0.1", "8.8.8.8", "api.groq.com", "llm.wiro.ai", "milo-box",
+                     "local", "evil.local.example.com"):
+            assert not llm._is_local_host(host), f"{host} should be remote"
+        socket.getaddrinfo = real_gai
+
+        llm.API_KEY = ""
+        assert llm.configured(_HOME) is None, "home network must not ask for an API key"
+        assert llm.configured("http://milo-box.local:8080/v1") is None
+        assert llm.configured("https://api.groq.com/openai/v1"), "Groq still needs a key"
+        print("[smoke] 192.168.1.20 passes configured() with no key")
+
+        llm.API_KEY = "gsk-test"         # a key in .env must still not reach the LAN
+        llm.requests.post = fake
+        llm._post_to(_HOME, {"model": "m"}, stream=False, timeout=5)
+        url, kw = seen[-1]
+        assert url == f"{_HOME}/chat/completions", url
+        assert "reasoning_format" not in kw["json"] and "reasoning_effort" not in kw["json"], kw["json"]
+        assert "Authorization" not in (kw.get("headers") or {}), "never send the Groq key to the LAN"
+        assert kw["timeout"] == (llm.CONNECT_TIMEOUT_S, 5), \
+            "a home box gets the short connect timeout, so one that's off fails fast"
+        llm._post_to("http://127.0.0.1:8080/v1", {"model": "m"}, stream=False, timeout=5)
+        assert seen[-1][1]["timeout"] == 5, "loopback keeps its plain timeout"
+        print("[smoke] home network: no reasoning_format, no key, short connect timeout")
+    finally:
+        socket.getaddrinfo = real_gai
+        llm.requests.post, llm.API_KEY = real_post, real_key
+
+
+def _check_fallback_30b() -> None:
+    """Offline: with the fallback set to the home 30B, a Groq 429 lands there."""
+    print("\n[smoke] -- fallback to the home 30B (offline) --")
+    saved = (llm.requests.post, llm.RETRY_WAIT_S, llm.RETRY_WAIT_CAP_S, llm.BASE_URL,
+             llm.MODEL, llm.API_KEY, llm.FALLBACK_BASE_URL, llm.FALLBACK_MODEL)
+    llm.RETRY_WAIT_S, llm.RETRY_WAIT_CAP_S = 0.01, 0.01
+    llm.BASE_URL, llm.MODEL, llm.API_KEY = "https://groq.invalid/openai/v1", "openai/gpt-oss-120b", "k"
+    llm.FALLBACK_BASE_URL, llm.FALLBACK_MODEL = "http://192.168.1.20:8083/v1", "qwen3-30b-a3b"
+    seen: list[tuple[str, dict, dict]] = []
+
+    def fake(url, **kw):
+        seen.append((url, kw.get("json") or {}, kw.get("headers") or {}))
+        return _fake_response(429 if "groq" in url else 200, retry_after="0.01", body={"ok": True})
+
+    try:
+        llm.requests.post = fake
+        llm.new_turn()
+        assert llm._post({"model": llm.MODEL}).status_code == 200
+        url, payload, headers = seen[-1]
+        assert url == "http://192.168.1.20:8083/v1/chat/completions", url
+        assert payload["model"] == "qwen3-30b-a3b", payload
+        assert "reasoning_format" not in payload and "Authorization" not in headers
+        print("[smoke] groq 429 -> qwen3-30b-a3b @ 192.168.1.20:8083")
+
+        seen.clear()
+        llm.warm_fallback("system", [])
+        assert seen and seen[0][0].startswith("http://192.168.1.20:8083/v1"), seen
+        assert seen[0][1]["model"] == "qwen3-30b-a3b"
+        print("[smoke] warm-up goes to the 30B fallback")
+
+        seen.clear()                     # primary on the home network: it is warmed itself
+        llm.BASE_URL, llm.MODEL = _HOME, "qwen3-30b-a3b"
+        llm.warm_fallback("system", [])
+        assert [u for u, _, _ in seen] == [f"{_HOME}/chat/completions"], seen
+        print("[smoke] warm-up goes to a local-30b primary")
+
+        def sse(url, **kw):              # llama-server splits Qwen3's thinking out
+            r = _fake_response(200)
+            lines = [{"reasoning_content": "<think>the user wants"}, {"content": "Hi there."}]
+            r.raw = io.BytesIO("".join(
+                f"data: {json.dumps({'choices': [{'delta': d}]})}\n\n" for d in lines
+            ).encode("utf-8") + b"data: [DONE]\n\n")
+            return r
+        llm.requests.post = sse
+        said = "".join(e["text"] for e in llm.stream_chat([{"role": "user", "content": "hi"}])
+                       if e["type"] == "content")
+        assert said == "Hi there.", f"the 30B's thinking must never reach his voice: {said!r}"
+        print("[smoke] local-30b: reasoning_content is dropped, only content is spoken")
+    finally:
+        (llm.requests.post, llm.RETRY_WAIT_S, llm.RETRY_WAIT_CAP_S, llm.BASE_URL,
+         llm.MODEL, llm.API_KEY, llm.FALLBACK_BASE_URL, llm.FALLBACK_MODEL) = saved
+        llm.new_turn()
+
+
+def _check_background() -> None:
+    """Offline: the memory writer uses the background model when it is set."""
+    print("\n[smoke] -- background model (offline) --")
+    saved = (llm.requests.post, llm.BASE_URL, llm.MODEL, llm.API_KEY,
+             llm.FALLBACK_BASE_URL, llm.BACKGROUND_BASE_URL, llm.BACKGROUND_MODEL)
+    llm.BASE_URL, llm.MODEL, llm.API_KEY = "https://groq.invalid/openai/v1", "openai/gpt-oss-120b", "k"
+    llm.FALLBACK_BASE_URL = ""
+    summary = {"topics": ["birthday"], "instructions": [], "learnings": ["mom: March 14"],
+               "score": 0.6}
+    body = {"choices": [{"message": {"content": json.dumps(summary)}}]}
+    history = [{"role": "user", "content": "My mom's birthday is March 14."},
+               {"role": "assistant", "content": "Got it, March 14."}]
+    seen: list[tuple[str, dict]] = []
+    down: set[str] = set()
+
+    def fake(url, **kw):
+        seen.append((url, kw.get("json") or {}))
+        if any(url.startswith(d) for d in down):
+            raise requests.ConnectionError("box is off")
+        r = _fake_response(200, body=body)
+        if kw.get("stream"):
+            r.raw = io.BytesIO(b"data: [DONE]\n\n")
+        return r
+
+    try:
+        llm.requests.post = fake
+        # Unset: today's behaviour, the chat model on the chat endpoint.
+        llm.BACKGROUND_BASE_URL = llm.BACKGROUND_MODEL = ""
+        assert memory_writer._generate_summary(history)["topics"] == ["birthday"]
+        assert [(u, p["model"]) for u, p in seen] == [
+            ("https://groq.invalid/openai/v1/chat/completions", "openai/gpt-oss-120b")], seen
+        print("[smoke] unset: memory writer on the chat model")
+
+        seen.clear()
+        llm.BACKGROUND_BASE_URL, llm.BACKGROUND_MODEL = _HOME, "qwen3-30b-a3b"
+        assert memory_writer._generate_summary(history)["topics"] == ["birthday"]
+        assert [(u, p["model"]) for u, p in seen] == [
+            (f"{_HOME}/chat/completions", "qwen3-30b-a3b")], seen
+        assert seen[0][1]["response_format"] == {"type": "json_object"}
+        assert "reasoning_format" not in seen[0][1]
+        print("[smoke] set: memory writer on qwen3-30b-a3b @ the home network")
+
+        seen.clear()                     # conversation never uses the background model
+        list(llm.stream_chat([{"role": "user", "content": "hi"}]))
+        assert seen[0][0].startswith("https://groq.invalid"), seen
+        assert seen[0][1]["model"] == "openai/gpt-oss-120b"
+
+        seen.clear()                     # model alone, on the chat endpoint, decides its own params
+        llm.BACKGROUND_BASE_URL, llm.BACKGROUND_MODEL = "", "llama-3.1-8b-instant"
+        llm.chat_once_json([{"role": "user", "content": "x"}], background=True)
+        assert seen[0][1]["model"] == "llama-3.1-8b-instant"
+        assert "reasoning_format" not in seen[0][1], \
+            "a non-reasoning background model must not get reasoning params (Groq 400s)"
+        print("[smoke] model alone: chat endpoint, own reasoning params")
+
+        seen.clear()                     # box off: the job still runs, on the chat model
+        llm.BACKGROUND_BASE_URL, llm.BACKGROUND_MODEL = _HOME, "qwen3-30b-a3b"
+        down.add(_HOME)
+        assert memory_writer._generate_summary(history)["topics"] == ["birthday"]
+        assert [u for u, _ in seen] == [f"{_HOME}/chat/completions",
+                                        "https://groq.invalid/openai/v1/chat/completions"], seen
+        assert seen[-1][1]["model"] == "openai/gpt-oss-120b"
+        print("[smoke] background box off -> chat model, memory kept")
+    finally:
+        (llm.requests.post, llm.BASE_URL, llm.MODEL, llm.API_KEY,
+         llm.FALLBACK_BASE_URL, llm.BACKGROUND_BASE_URL, llm.BACKGROUND_MODEL) = saved
+        llm.new_turn()
+
+
+def _check_prompt_prefix() -> None:
+    """Offline: two turns a minute apart share the system prompt up to the clock line,
+    so a local server's prompt cache reuses the whole stable part."""
+    print("\n[smoke] -- stable prompt prefix (offline) --")
+    from datetime import datetime as _dt
+    import loop
+
+    class _Clock(_dt):
+        at = _dt(2026, 12, 15, 14, 41)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.at
+
+    real_dt, real_mem = loop.datetime, loop._memory_block
+    try:
+        loop.datetime = _Clock
+        loop._memory_block = "Things I remember:\n- his mom's birthday is March 14"
+        first = loop._system_message()
+        _Clock.at = _dt(2026, 12, 15, 14, 42)
+        second = loop._system_message()
+        assert first != second, "the clock line should move"
+        cut = first.rindex("\n\nNow ")
+        assert first[:cut] == second[:cut], "everything before the clock line must match"
+        assert first.startswith(loop.SYSTEM_PROMPT)
+        assert loop._memory_block in first[:cut], "the memory block belongs in the stable part"
+        assert "\n\n" not in first[cut + 2:], "the clock / tasks / working-on line comes last"
+        print(f"[smoke] {cut} of {len(first)} chars shared a minute apart")
+    finally:
+        loop.datetime, loop._memory_block = real_dt, real_mem
 
 
 def _check_config() -> None:
@@ -250,7 +589,12 @@ def _check_forced_json() -> None:
 
 def main() -> int:
     _check_retry()
+    _check_patient_wait()
     _check_fallback()
+    _check_home_network()
+    _check_fallback_30b()
+    _check_background()
+    _check_prompt_prefix()
     _check_config()
     _check_stream_text()
     _check_stream_tool_call()

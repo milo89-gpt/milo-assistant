@@ -28,7 +28,10 @@ import ui
 GROQ_URL = "https://api.groq.com/openai/v1"
 LOCAL_URL = "http://127.0.0.1:8080/v1"
 WIRO_URL = "https://llm.wiro.ai/v1"
-PROVIDERS = {"groq": GROQ_URL, "wiro": WIRO_URL, "local": LOCAL_URL}
+# The bigger local model, served by llama-server somewhere on the home network
+# (the Mac, later the Milo box). Its address lives in config, not in code.
+HOME_URL = os.environ.get("MILO_LLM_HOME_URL", "http://127.0.0.1:8083/v1")
+PROVIDERS = {"groq": GROQ_URL, "wiro": WIRO_URL, "local": LOCAL_URL, "home": HOME_URL}
 LIVE_PROVIDERS = ("groq", "wiro")   # the ones with a /models list worth fetching
 
 MODEL_FILE = Path(__file__).resolve().parents[2] / "data" / "model"
@@ -37,7 +40,7 @@ ENV_VARS = ("MILO_LLM_MODEL", "MILO_LLM_BASE_URL")
 # Live ids that aren't chat models: speech, guardrail classifiers.
 _NON_CHAT = ("whisper", "orpheus", "tts", "guard", "playai")
 # Substrings of a live id that mark a reasoning model (takes reasoning_*).
-_REASONING_HINTS = ("gpt-oss", "qwen3", "r1")
+_REASONING_HINTS = llm.REASONING_HINTS
 
 
 class Choice(NamedTuple):
@@ -64,6 +67,10 @@ ALIASES: list[Choice] = [
     # Wiro hosts an ablated Qwen that doesn't refuse desktop agent work. Not a
     # reasoning model as far as the request goes: the gateway takes no reasoning_*.
     Choice("wiro", "wiro", "qwen/qwen3-8-27b-obliterated", False),
+    # Last so the /model numbers above don't move.
+    # Qwen3 30B-A3B on llama-server (start-llama-server-30b.sh). Local, so no
+    # reasoning_* is sent; the server's --reasoning off keeps thinking out of content.
+    Choice("local-30b", "home", "qwen3-30b-a3b", False),
 ]
 
 _live_cache: dict[str, list[str]] = {}
@@ -139,7 +146,9 @@ def resolve(query: str, live_ids: list[str],
     ``provider/id``, then every query word being a whole word of the id, then
     prefix, then substring. One match in the winning tier is the answer; two
     or more return ``(None, candidates)`` so the caller lists them instead of
-    guessing. No match anywhere is ``(None, [])``.
+    guessing. No match anywhere is ``(None, [])``. One exception in the prefix
+    tier: when one alias starts all the others ("local" inside "local-30b"),
+    that shortest alias is the narrowest thing the prefix can mean.
     """
     q = query.strip().lower()
     if not q:
@@ -162,13 +171,22 @@ def resolve(query: str, live_ids: list[str],
                   or any(f.split("/")[-1].startswith(q) for f in fields[c.ref]),
         lambda c: any(q in f for f in fields[c.ref]),
     ]
-    for pred in tiers:
+    for i, pred in enumerate(tiers):
         hits = tier(pred)
         if len(hits) == 1:
             return hits[0], []
         if hits:
-            return None, hits
+            nested = _nested_alias(hits) if i == 2 else None
+            return (nested, []) if nested else (None, hits)
     return None, []
+
+
+def _nested_alias(hits: list[Choice]) -> Choice | None:
+    """The hit whose alias starts every other hit's alias, or None."""
+    for c in hits:
+        if c.alias and all(o is c or o.alias.startswith(c.alias) for o in hits):
+            return c
+    return None
 
 
 # --------------------------------------------------------------------------- #

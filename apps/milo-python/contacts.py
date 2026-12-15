@@ -294,7 +294,7 @@ CREATE INDEX IF NOT EXISTS idx_contact_emails_contact ON contact_emails(contact_
 # or reappear as a duplicate. In a system *with* delete this would be a bug.
 #
 # On CLAUDE.md's no-owner-name rule: that rule denies Milo an *owner*. Will Rice
-# is already named in loop.py as MEETING_EMAIL_TO, i.e. as a correspondent, and
+# is already named in code as the meeting-summary recipient (mail.friend_address()), and
 # the note below calls him a friend - the exact category the rule contemplates.
 # Seeding a friend is the rule working, not an exception to it.
 SEED_ID = "seed-0001"      # fixed, not uuid4: it has to be stable across runs
