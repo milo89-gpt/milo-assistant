@@ -6,11 +6,16 @@ Run:
 Fully offline: Gmail is faked, and contacts.DB_PATH points at a temp dir (the
 fresh book is seeded with one contact, which is the "known sender" here).
 Covers sender filtering (automated / unknown / known / cooldown), the history
-re-baseline, body extraction and quote stripping, and next_input's mail path.
+re-baseline, body extraction and quote stripping, next_input's mail path, and
+reply threading (#18): fetch_full's thread ids, a single "Re:", and a mail
+turn's send_email to the sender landing in the same thread while a send to
+anyone else stays a fresh email.
 """
 from __future__ import annotations
 
 import base64
+import email
+import email.policy
 import shutil
 import tempfile
 from pathlib import Path
@@ -102,12 +107,170 @@ def test_next_input() -> None:
     print("ok  next_input: mail only with take_mail, soft_stop wired")
 
 
+# --------------------------------------------------------------------------- #
+# Reply threading (#18): Gmail is faked at mail._service, so nothing is sent.
+# --------------------------------------------------------------------------- #
+THREAD, PARENT, OLDER = "t-routes", "<abc@mail.example.com>", "<older@mail.example.com>"
+
+
+class _Req:
+    def __init__(self, result):
+        self.result = result
+
+    def execute(self):
+        return self.result
+
+
+class _FakeGmail:
+    """Just enough of the Gmail service for fetch_full and send. Each send is
+    recorded as (body dict, parsed email.message.Message)."""
+
+    def __init__(self, full: dict | None = None):
+        self.full = full or {}
+        self.sent: list[tuple[dict, email.message.Message]] = []
+
+    def users(self): return self
+    def messages(self): return self
+
+    def get(self, **kw):
+        return _Req(self.full)
+
+    def send(self, userId, body, media_body=None):
+        raw = (media_body.data if media_body is not None
+               else base64.urlsafe_b64decode(body["raw"]))
+        self.sent.append((dict(body), email.message_from_bytes(raw, policy=email.policy.default)))
+        return _Req({"id": "sent"})
+
+
+class _Media:
+    """Stands in for googleapiclient.http.MediaIoBaseUpload: keeps the bytes."""
+
+    def __init__(self, fh, mimetype=None, resumable=False):
+        self.data = fh.getvalue()
+
+
+def _original() -> dict:
+    """A fetch_full dict for a contact's mail that is already a reply in a thread."""
+    return {"id": "m9", "from": "Will", "from_email": KNOWN, "subject": "Re: Re: Routes",
+            "snippet": "s", "body": "Can you send the route list?", "auto": False,
+            "thread_id": THREAD, "message_id": PARENT, "references": OLDER}
+
+
+def test_fetch_full_ids() -> None:
+    fake = _FakeGmail({"id": "m9", "threadId": THREAD, "snippet": "hi", "payload": {
+        "mimeType": "text/plain", "body": {"data": base64.urlsafe_b64encode(b"hi").decode()},
+        "headers": [{"name": "From", "value": f"Will <{KNOWN}>"},
+                    {"name": "Subject", "value": "Re: Routes"},
+                    {"name": "Message-Id", "value": f" {PARENT} "},
+                    {"name": "References", "value": f"{OLDER}\r\n {PARENT}"}]}})
+    real = mail._service
+    mail._service = lambda: fake
+    try:
+        m = mail.fetch_full("m9")
+    finally:
+        mail._service = real
+    assert m["thread_id"] == THREAD, m
+    assert m["message_id"] == PARENT, "Message-ID header is case-insensitive and trimmed"
+    assert m["references"] == f"{OLDER} {PARENT}", "folded References joined on one line"
+    print("ok  fetch_full: thread id, Message-ID and References")
+
+
+def test_reply_subject() -> None:
+    assert mail.reply_subject("Re: Re: Routes") == "Re: Routes"
+    assert mail.reply_subject("RE: re:Routes") == "Re: Routes"
+    assert mail.reply_subject("Re[2]: Routes") == "Re: Routes"
+    assert mail.reply_subject("Routes") == "Re: Routes"
+    assert mail.reply_subject("Fwd: Routes") == "Re: Fwd: Routes"
+    assert mail.reply_subject("Rerouting") == "Re: Rerouting", "a word starting with re is kept"
+    assert mail.reply_subject("") == "Re: your email"
+    print("ok  reply_subject: one Re: however many the thread piled up")
+
+
+def test_mail_turn_threads() -> None:
+    import googleapiclient.http as ghttp
+    import keys
+    import loop
+    import tools
+
+    fake = _FakeGmail()
+    results: list[str] = []
+    seen_ctx: list = []
+
+    def fake_reply(nudge):
+        assert 'subject "Re: Routes"' in nudge, "nudge's reply subject not normalized"
+        seen_ctx.append(tools._reply_ctx)
+        send = tools._HANDLERS["send_email"]
+        # The model's subject and case don't matter: the sender's address does.
+        results.append(send({"to": f"Will <{KNOWN.upper()}>", "subject": "Routes!",
+                             "body": "Here is the list.", "confirmed": True}))
+        results.append(send({"to": "someone.else@example.com", "subject": "Hello",
+                             "body": "A fresh one.", "confirmed": True}))
+        results.append(send({"to": f"{KNOWN}, someone.else@example.com", "subject": "Both",
+                             "body": "Not reply-all.", "confirmed": True}))
+
+    real = (mail._service, loop.reply, loop.speak_streaming, ghttp.MediaIoBaseUpload)
+    mail._service = lambda: fake
+    loop.reply = fake_reply
+    loop.speak_streaming = lambda chunks: list(chunks)
+    ghttp.MediaIoBaseUpload = _Media
+    keys.interrupt.clear()
+    try:
+        loop._mail_turn({"contact": {"name": "Will", "emails": [KNOWN]}, "msg": _original()})
+        assert seen_ctx and seen_ctx[0]["thread_id"] == THREAD, "context not set during the turn"
+        assert tools._reply_ctx is None, "reply context left set after the turn"
+
+        (body, reply), (body2, fresh), (body3, both) = fake.sent
+        assert body.get("threadId") == THREAD, body
+        assert reply["In-Reply-To"] == PARENT
+        assert reply["References"].split() == [OLDER, PARENT]
+        assert reply["Subject"] == "Re: Routes", reply["Subject"]
+        assert results[0].endswith("as a reply in the same thread."), results[0]
+        for b, m, subj in ((body2, fresh, "Hello"), (body3, both, "Both")):
+            assert "threadId" not in b, b
+            assert m["In-Reply-To"] is None and m["References"] is None
+            assert m["Subject"] == subj
+        assert results[1] == "Sent to someone.else@example.com.", results[1]
+
+        # After the turn a send to the same sender is a fresh email again.
+        fake.sent.clear()
+        tools._HANDLERS["send_email"]({"to": KNOWN, "subject": "Later", "body": "x",
+                                       "confirmed": True})
+        assert "threadId" not in fake.sent[0][0] and fake.sent[0][1]["In-Reply-To"] is None
+
+        # The attachment path (a media upload) threads too.
+        fake.sent.clear()
+        mail.send(KNOWN, "ignored", "see attached", [("routes.txt", b"route 1")],
+                  reply_to=_original())
+        body, m = fake.sent[0]
+        assert body == {"threadId": THREAD}, body
+        assert m["In-Reply-To"] == PARENT and m["Subject"] == "Re: Routes"
+        assert [p.get_filename() for p in m.iter_attachments()] == ["routes.txt"]
+
+        # A turn that blows up still clears the context.
+        def boom(nudge):
+            raise RuntimeError("model fell over")
+        loop.reply = boom
+        try:
+            loop._mail_turn({"contact": {"name": "Will"}, "msg": _original()})
+        except RuntimeError:
+            pass
+        assert tools._reply_ctx is None, "reply context survived a crashed turn"
+    finally:
+        mail._service, loop.reply, loop.speak_streaming, ghttp.MediaIoBaseUpload = real
+        tools.set_reply_context(None)
+    print("ok  threading: a mail turn's reply to the sender threads (plain and attached); "
+          "others stay fresh")
+
+
 if __name__ == "__main__":
     try:
         test_filters()
         test_poll_and_rebaseline()
         test_body()
         test_next_input()
+        test_fetch_full_ids()
+        test_reply_subject()
+        test_mail_turn_threads()
     finally:
         shutil.rmtree(_TMP, ignore_errors=True)
     print("all mailwatch smoke checks passed")

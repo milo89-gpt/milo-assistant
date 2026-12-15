@@ -51,6 +51,7 @@ import sqlite3
 import uuid
 from collections.abc import Callable
 from datetime import datetime
+from email.utils import getaddresses
 from pathlib import Path
 from typing import Any
 
@@ -796,6 +797,39 @@ def _load_attachments(raw: Any) -> tuple[list[tuple[str, bytes]], list[str], lis
     return files, shown, problems
 
 
+# Reply context: while loop._mail_turn answers a contact's email, the message
+# being answered. A send_email to its sender becomes a reply in that email's
+# thread (mail.send's reply_to); a send to anyone else, or any send outside a
+# mail turn, is a fresh email. Set by code, never by the model, so he doesn't
+# have to copy ids. Keys: from_email, thread_id, message_id, references,
+# subject (the original's, as mail.fetch_full returns them). One message at a
+# time; None when no mail turn is running.
+_reply_ctx: dict[str, str] | None = None
+
+
+def set_reply_context(msg: dict[str, Any] | None) -> None:
+    """Hold `msg` (a mail.fetch_full dict) as the email being answered, or clear
+    it with None. The caller clears it in a `finally`."""
+    global _reply_ctx
+    if not msg or not msg.get("from_email"):
+        _reply_ctx = None
+        return
+    _reply_ctx = {k: str(msg.get(k) or "") for k in
+                  ("from_email", "thread_id", "message_id", "references", "subject")}
+
+
+def reply_context_for(to: str) -> dict[str, str] | None:
+    """The reply context when `to` is exactly its sender (one address, case
+    ignored, as contacts.find_by_email compares), else None."""
+    ctx = _reply_ctx
+    if not ctx:
+        return None
+    addrs = [a for _, a in getaddresses([to or ""]) if a]
+    if len(addrs) == 1 and addrs[0].casefold() == ctx["from_email"].casefold():
+        return ctx
+    return None
+
+
 def _tool_send_email(args: dict[str, Any]) -> str:
     to = (args.get("to") or "").strip()
     subject = (args.get("subject") or "").strip()
@@ -816,8 +850,9 @@ def _tool_send_email(args: dict[str, Any]) -> str:
         return "No recipient given."
     if not body and not files:
         return "Nothing to send (empty body)."
+    ctx = reply_context_for(to)
     try:
-        mail.send(to, subject, body, files)
+        mail.send(to, subject, body, files, reply_to=ctx)
     except mail.MailConfigError as e:
         return f"My email isn't set up yet: {e}"
     except ValueError as e:
@@ -827,7 +862,7 @@ def _tool_send_email(args: dict[str, Any]) -> str:
         counters.bump(counters.TOOL_ERRORS)
         reason = getattr(e, "reason", "") or str(e)
         return f"Not sent - Gmail refused it: {reason}"[:400]
-    return f"Sent to {to}{attached}."
+    return f"Sent to {to}{attached}" + (", as a reply in the same thread." if ctx else ".")
 
 
 def _tool_read_email(args: dict[str, Any]) -> str:
