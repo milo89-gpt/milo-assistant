@@ -39,6 +39,7 @@ import llm
 import mail
 import mailwatch
 import models
+import schedule
 import skills
 import speak
 import stt
@@ -151,6 +152,10 @@ TOOL_LABEL_TEXTS: dict[str, str] = {
     "plan_task": "Planning it out.",
     "ask_friend": "Asking my friend.",
     "unblock_task": "Unblocking a task.",
+    "remind": "Setting a reminder.",
+    "schedule_task": "Putting that on my schedule.",
+    "list_schedule": "Checking my schedule.",
+    "cancel_schedule": "Taking that off my schedule.",
     "check_health": "Checking how I'm feeling.",
     "save_memory": "Saving a memory.",
     "web_search": "Searching the web.",
@@ -184,6 +189,10 @@ MEETING_START_TEXT = "Meeting mode started."
 MEETING_END_TEXT = "Meeting ended. Milo is asleep."
 _MEETING_START_AUDIO = None
 _MEETING_END_AUDIO = None
+
+# A due reminder (schedule.py) is this phrase, pre-rendered, then its own words.
+REMINDER_TEXT = "Reminder."
+_REMINDER_AUDIO = None
 
 # Wake / sleep acknowledgements. Pre-rendered at startup so a random one plays
 # *instantly* on the transition (no LLM latency) — a quick, human-feeling
@@ -393,6 +402,23 @@ MAIL_ANSWER_NOTE = (
     "\n(This email answers the question I asked {name} about '{task}'. That job is "
     "current again with the answer on it: I carry on with it from my notes instead of "
     "setting a new task, and reply to {name} with the result when it's done.)")
+
+# A scheduled task (schedule.py) that came due: announced by code in one line, set
+# as the current task, then this turn starts it. From here it is any task: rounds,
+# resumes, and every confirm rule. Only his friend can schedule one (tools refuses
+# in a mail turn), so the job is his friend's.
+SCHEDULED_NUDGE = (
+    "(A job my friend put on my schedule is due now: {task}. My friend isn't asking "
+    "this right now; I said I'm starting it. It's my current task. Do it with my "
+    "tools, with every usual rule (say what I'm sending first, wait for a yes where "
+    "one is needed), note_progress as each step succeeds, and when it's finished "
+    "clear it with set_task, an empty task and a one-line result. Then say in one "
+    "short sentence what I did.)")
+# "Milo, snooze that": the last reminder said, again in schedule.SNOOZE_MIN minutes.
+SNOOZE_RE = re.compile(r"\bsnooze\b", re.IGNORECASE)
+SNOOZE_WINDOW_S = 30 * 60      # how long after a reminder "snooze that" still means it
+_last_reminder: tuple[dict, float] | None = None   # (entry, monotonic time said)
+MISSED_SAID_TEXT = "While I was off, these came due."
 
 # ------------------------------------------------------------------------- #
 # Meeting mode
@@ -891,7 +917,7 @@ def _prerender_announcements() -> tuple[int, int]:
     the reason the startup output is assertable offline at all.
     """
     global _STALL_AUDIO, _TOOL_LABEL_AUDIO, _MEETING_START_AUDIO, _MEETING_END_AUDIO
-    global _WAKE_AUDIO, _SLEEP_AUDIO
+    global _WAKE_AUDIO, _SLEEP_AUDIO, _REMINDER_AUDIO
     executor = speak.get_executor()
     stall_fut = executor.submit(speak._synth, STALL_TEXT)
     tool_futs = {
@@ -900,6 +926,7 @@ def _prerender_announcements() -> tuple[int, int]:
     }
     meeting_start_fut = executor.submit(speak._synth, MEETING_START_TEXT)
     meeting_end_fut = executor.submit(speak._synth, MEETING_END_TEXT)
+    reminder_fut = executor.submit(speak._synth, REMINDER_TEXT)
     wake_futs = [executor.submit(speak._synth, t) for t in WAKE_TEXTS]
     sleep_futs = [executor.submit(speak._synth, t) for t in SLEEP_TEXTS]
     ok = bad = 0
@@ -931,6 +958,13 @@ def _prerender_announcements() -> tuple[int, int]:
             _MEETING_START_AUDIO = audio
         else:
             _MEETING_END_AUDIO = audio
+    try:
+        _REMINDER_AUDIO = reminder_fut.result()
+        ok += 1
+    except Exception as e:
+        ui.note(f"pre-render failed for 'reminder': {type(e).__name__}: {e}")
+        _REMINDER_AUDIO = None
+        bad += 1
     # Wake/sleep phrase banks: keep only the buffers that rendered successfully.
     for name, futs, target in (("wake", wake_futs, "_WAKE_AUDIO"),
                                ("sleep", sleep_futs, "_SLEEP_AUDIO")):
@@ -1835,7 +1869,8 @@ def _mail_turn(item: dict) -> None:
     if answered:
         nudge += MAIL_ANSWER_NOTE.format(name=name, task=answered["text"])
     try:
-        reply(nudge, patient=True)
+        with tools.mail_turn():   # an email can't put things on his schedule
+            reply(nudge, patient=True)
     finally:
         tools.set_reply_context(None)
         tools.unpark_tasks(parked)   # unfinished email task stays current; else the friend's is back
@@ -1843,6 +1878,131 @@ def _mail_turn(item: dict) -> None:
         # that did nothing, or was cut off with Space, doesn't loop.
         _resumes = 0
         _resume_blocked = _turn_interrupted or _turn_calls <= _turn_failed
+
+
+def _say(text: str, lead: object = None) -> bool:
+    """Say one line aloud (and print it), after an optional pre-rendered `lead`
+    phrase. Space cuts it. False if it was cut."""
+    keys.interrupt.clear()
+    keys.speaking.set()  # so Space can cut it, and typing isn't drawn over it
+    try:
+        if lead is not None:
+            _play_announcements(lead)
+        if not keys.interrupt.is_set():
+            speak_streaming(iter([text]))
+    except Exception as e:
+        ui.warn(f"tts failed: {type(e).__name__}: {e}")
+    finally:
+        ui.stream_end()
+        keys.speaking.clear()
+    cut = keys.interrupt.is_set()
+    keys.interrupt.clear()
+    return not cut
+
+
+def _say_reminder(entry: dict) -> None:
+    """"Reminder." then its words. It goes into _history as a pair, so a "what
+    was that?" right after has something to go on, and becomes the one "snooze
+    that" means."""
+    global _last_reminder
+    ui.blank()
+    ui.event("reminder", detail=entry["text"])
+    _say(entry["text"], lead=_REMINDER_AUDIO)
+    _history.append({"role": "user", "content": "(A reminder came due.)"})
+    _history.append({"role": "assistant", "content": f"Reminder: {entry['text']}"})
+    _last_reminder = (entry, time.monotonic())
+
+
+def _due_turn(entry: dict) -> None:
+    """Something on the schedule came due (schedule.py), taken between
+    utterances. A reminder is said. A scheduled task is announced in one line,
+    set as the current task, and worked; an unfinished one carries on through
+    the resume path like any task. Space during the announcement skips the work
+    (the entry has fired; a repeat comes back at its next time)."""
+    global _resumes, _resume_blocked
+    if not schedule.claim(entry):
+        ui.note(f"schedule: '{entry['text']}' was cancelled or already done - skipped")
+        return
+    if entry["kind"] == "reminder":
+        _say_reminder(entry)
+        return
+    ui.blank()
+    ui.event("scheduled task", detail=entry["text"])
+    if not _say(f"Scheduled task: {entry['text']}. Starting now."):
+        ui.status("scheduled task skipped - interrupted")
+        return
+    with tools.task_origin(entry.get("origin") or "friend"):
+        tools.set_task_text(entry["text"])
+    _resumes = 0
+    # TODO(#8): once PR #27 lands, run this turn patient (llm.PATIENT / reply(patient=True))
+    # so a scheduled job waits out Groq's rate limit instead of falling back.
+    reply(SCHEDULED_NUDGE.format(task=entry["text"]))
+    _resume_blocked = _turn_interrupted or _turn_calls <= _turn_failed
+
+
+def _snooze_last() -> bool:
+    """ "Milo, snooze that": the reminder said last (within SNOOZE_WINDOW_S)
+    comes back in schedule.SNOOZE_MIN minutes. False when there's none to snooze."""
+    global _last_reminder
+    if _last_reminder is None or time.monotonic() - _last_reminder[1] > SNOOZE_WINDOW_S:
+        return False
+    again = schedule.snooze(_last_reminder[0])
+    _last_reminder = None
+    ui.event("snoozed", detail=f"{schedule.SNOOZE_MIN} min")
+    _say(f"Okay, I'll remind you again at {schedule.spoken_when(again['due_at']).split(' at ')[-1]}.")
+    return True
+
+
+def _held_after_meeting() -> None:
+    """After "Meeting ended": everything that came due during the meeting waited
+    on schedule.inbox (meeting mode never takes from it). Each reminder is said
+    now, and the list is emailed to the meeting address. Scheduled tasks go back
+    on the queue, so the main loop announces and works them next, as usual."""
+    held = schedule.drain()
+    said, later = [], []
+    for entry in held:
+        if entry["kind"] != "reminder":
+            later.append(entry)
+            continue
+        if schedule.claim(entry):
+            _say_reminder(entry)
+            said.append(entry)
+    for entry in later:
+        schedule.inbox.put(entry)
+        schedule.arrived.set()
+    if not said and not later:
+        return
+    lines = [f"- {schedule.spoken_when(e['due_at'])}: {e['text']}" for e in said]
+    lines += [f"- {schedule.spoken_when(e['due_at'])}: {e['text']} (scheduled task, starting now)"
+              for e in later]
+    body = "These came due during the meeting and waited until it ended:\n\n" + "\n".join(lines) + "\n"
+    try:
+        mail.send(MEETING_EMAIL_TO, "Reminders held during the meeting", body)
+        ui.step("held reminders emailed", MEETING_EMAIL_TO)
+    except mail.MailConfigError as e:
+        ui.step("held reminders emailed", f"skipped - {e}", ok=False)
+    except Exception as e:
+        ui.step("held reminders emailed", f"failed - {type(e).__name__}: {e}", ok=False)
+
+
+def _announce_missed() -> None:
+    """At startup: what came due while Milo wasn't running, said once, oldest
+    first, up to schedule.MISSED_MAX and "and N more". Each is marked fired
+    first (schedule.take_missed), so a restart loop never says them again."""
+    try:
+        missed = schedule.take_missed()
+    except Exception as e:   # a bad store must not stop him starting
+        ui.warn(f"schedule not readable: {type(e).__name__}: {e}")
+        return
+    if not missed:
+        return
+    shown = missed[:schedule.MISSED_MAX]
+    parts = [("Reminder: " if e["kind"] == "reminder" else "Scheduled task, now on my list: ")
+             + e["text"] for e in shown]
+    more = len(missed) - len(shown)
+    text = f"{MISSED_SAID_TEXT} " + ". ".join(parts) + "." + (f" And {more} more." if more else "")
+    ui.event("missed while off", detail=f"{len(missed)} due")
+    _say(text)
 
 
 def _on_sleep_or_exit() -> None:
@@ -1903,8 +2063,19 @@ def capture_and_transcribe(*, onset_timeout: float | None = None,
     return transcript
 
 
+class _Either:
+    """Two events read as one, for listen's soft_stop (it only calls is_set)."""
+
+    def __init__(self, *events: threading.Event) -> None:
+        self.events = events
+
+    def is_set(self) -> bool:
+        return any(e.is_set() for e in self.events)
+
+
 def next_input(*, onset_timeout: float | None = None,
-               take_mail: bool = False) -> tuple[str, object, bool] | None:
+               take_mail: bool = False,
+               take_due: bool = False) -> tuple[str, object, bool] | None:
     """The next thing his friend said or typed: ``(kind, text, echoed)``.
 
     kind is "typed" or "voice". ``echoed`` is False for speech and for a typed
@@ -1914,6 +2085,9 @@ def next_input(*, onset_timeout: float | None = None,
     With ``take_mail`` (main() only, never the consent prompt), kind can also be
     "mail", with a mailwatch item in place of the text. Mail waits while the
     line has text, and only ends a capture between utterances (soft_stop).
+    With ``take_due`` (main() only), kind can be "due", with a schedule entry,
+    the same way; due entries go before mail. Meeting mode never calls this, so
+    anything due in a meeting waits.
 
     Typing stops listening: the first keystroke cuts any in-flight capture
     short (its audio is dropped), and nothing is captured while the line has
@@ -1935,6 +2109,13 @@ def next_input(*, onset_timeout: float | None = None,
             keys.redraw()
             keys.changed.wait(0.25)  # mic off; wake on the next edit or Enter
             continue
+        if take_due:
+            # Same order as mail: clear, then get.
+            schedule.arrived.clear()
+            try:
+                return "due", schedule.inbox.get_nowait(), False
+            except Empty:
+                pass
         if take_mail:
             # Clear before the get: the poller puts, then sets, so nothing is lost.
             mailwatch.arrived.clear()
@@ -1942,10 +2123,12 @@ def next_input(*, onset_timeout: float | None = None,
                 return "mail", mailwatch.inbox.get_nowait(), False
             except Empty:
                 pass
+        soft = [e for e, on in ((mailwatch.arrived, take_mail), (schedule.arrived, take_due)) if on]
         try:
             t = capture_and_transcribe(onset_timeout=onset_timeout,
                                        stop=keys.changed, hold=keys.busy,
-                                       soft_stop=mailwatch.arrived if take_mail else None)
+                                       soft_stop=(soft[0] if len(soft) == 1
+                                                  else _Either(*soft) if soft else None))
         except listen.Stopped:
             continue
         if keys.has_text() or not keys.submitted.empty():
@@ -2136,6 +2319,7 @@ SLASH_HELP = [
     "Say:",
     "  \"Milo, sleep\" / \"Milo, goodnight\" - sleep now",
     "  \"Milo, start meeting\" / \"Milo, stop meeting\" - silent notes, emailed after",
+    f"  \"Milo, snooze that\" - the last reminder again in {schedule.SNOOZE_MIN} minutes",
     "",
     "Type:",
     "  /awake [1-6] - adjust sleep timeout",
@@ -2145,6 +2329,7 @@ SLASH_HELP = [
     "  /skills [show|undo <name>] - my skills, from the Skills folder on the desktop",
     "  /memory [words] - my whole system prompt, or search my older memories",
     "  /health - my vitals, printed instead of read aloud",
+    "  /schedule - reminders and scheduled jobs coming up",
     "  /tasks - my task list, with each plan and where I am in it",
     "  /silent - toggle: replies are printed, not spoken",
     "  /sleep - same as \"Milo, sleep\"",
@@ -2294,6 +2479,11 @@ def _slash_command(text: str) -> str | None:
     elif cmd == "health":
         ui.event("health")
         ui.block(health.report())
+    elif cmd == "schedule":
+        coming = schedule.upcoming()
+        ui.event(f"{len(coming)} on my schedule")
+        for e in coming:
+            ui.result(schedule.describe(e))
     elif cmd == "silent":
         global _silent
         _silent = not _silent
@@ -2719,6 +2909,8 @@ def run_meeting_mode() -> None:
 
     ui.event("meeting ended", detail="asleep")
     _play_announcements(_MEETING_END_AUDIO)
+    # Held until now: nothing was said, and no scheduled job started, in the meeting.
+    _held_after_meeting()
 
 
 def main() -> int:
@@ -2798,6 +2990,9 @@ def main() -> int:
     watching = mailwatch.start()
     ui.step("mail", "watching my inbox for contacts" if watching
             else "Gmail not set up - no auto-replies", ok=watching)
+    # What came due while he was off is said once, before the watcher starts.
+    _announce_missed()
+    schedule.start()
     ui.event('ready - say "Milo"' + (" or type" if typing else ""),
              detail=("Space interrupts  " + ui.SEP + " " if typing else "")
              + "Ctrl-C to exit")
@@ -2807,8 +3002,8 @@ def main() -> int:
     try:
         while True:
             if not awake:
-                # 1. Check for queued mail
-                got = next_input(take_mail=True)
+                # 1. Check for queued mail and anything on the schedule now due
+                got = next_input(take_mail=True, take_due=True)
                 if got is None:
                     # 2. Check if any background scripts just finished to wake him
                     if _check_scripts_and_wake():
@@ -2827,6 +3022,13 @@ def main() -> int:
                     counters.mark_session()
                     awake = True
                     _mail_turn(transcript)
+                    continue
+                if kind == "due":
+                    # A reminder or scheduled job wakes him with no chime: saying it is the chime.
+                    _mark_wake()   # TODO(#6): _mark_wake("reminder") once PR #29's sessions.py lands
+                    counters.mark_session()
+                    awake = True
+                    _due_turn(transcript)
                     continue
                 # Typing is unambiguous intent: no wake word needed, no chime.
                 typed = kind == "typed"
@@ -2847,6 +3049,8 @@ def main() -> int:
                     continue
                 if is_sleep_command(transcript):
                     # "Milo, sleep" while already asleep - nothing to do.
+                    continue
+                if SNOOZE_RE.search(transcript) and _snooze_last():
                     continue
                 # Instant wake ack: a random pre-rendered "yeah?" plays right
                 # now, filling the first-reply latency so waking feels immediate.
@@ -2880,11 +3084,12 @@ def main() -> int:
                 resuming = _can_resume(tools.get_task(), _resumes, _resume_blocked)
                 # He just asked his friend something: listen once before going on.
                 listen_first = tools.take_just_asked()
-                if resuming and not listen_first and not keys.busy() and mailwatch.inbox.empty():
+                if (resuming and not listen_first and not keys.busy()
+                        and mailwatch.inbox.empty() and schedule.inbox.empty()):
                     _resume_task()
                     continue
                 ui.status(f"listening - {_awake_timeout_s:.0f}s to sleep")
-                got = next_input(onset_timeout=_awake_timeout_s, take_mail=True)
+                got = next_input(onset_timeout=_awake_timeout_s, take_mail=True, take_due=True)
                 if got is None and resuming:
                     _resume_task()
                     continue
@@ -2899,6 +3104,9 @@ def main() -> int:
                 if kind == "mail":
                     _mail_turn(transcript)
                     continue
+                if kind == "due":
+                    _due_turn(transcript)
+                    continue
                 if not transcript:
                     # VAD fired but whisper got nothing - stay awake, timer resets.
                     continue
@@ -2911,6 +3119,8 @@ def main() -> int:
                     run_meeting_mode()
                     ui.status('asleep - listening for "Milo"')
                     awake = False
+                    continue
+                if not cmd and SNOOZE_RE.search(transcript) and _snooze_last():
                     continue
                 if go_sleep or is_sleep_command(transcript):
                     ui.status("asleep - told to sleep")

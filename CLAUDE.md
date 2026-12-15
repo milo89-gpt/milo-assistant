@@ -1934,6 +1934,9 @@ intentionally a separate file.
   real: Ctrl-C still exiting is the thing no smoke test can check.
 - After touching `mailwatch.py`, `mail.py`'s watch helpers, or `next_input`,
   run `_smoke_mailwatch.py` (offline).
+- After touching `schedule.py`, the schedule table in `tasks.py`, the schedule
+  tools, `_due_turn`, or `next_input`, run `_smoke_schedule.py` (offline: fake
+  clock, temp `tasks.DB_PATH`, speech/email/LLM recorded).
 - After touching `mail.py` or the email tools, run `_smoke_email.py` — it needs
   a valid `token.json` (run `auth_gmail.py` once first) and hits the real
   mailbox (read-only unless `MILO_SMOKE_SEND=1`).

@@ -39,6 +39,11 @@ Today's tools:
   into the pending fingerprint, so a resolution that changes between the two
   turns re-gates instead of writing to a different person. There is no delete,
   matching ``docs.py``; a single field can be blanked instead.
+- ``remind`` / ``schedule_task`` / ``list_schedule`` / ``cancel_schedule``: Milo's
+  schedule (see ``schedule.py``). The model passes his friend's words for the
+  time ("tomorrow 9am") and code parses them, refusing what it can't read. The
+  two that add are refused in a mail turn (``mail_turn()``): only his friend
+  schedules.
 
 The loop driver in ``loop.py`` reads ``TOOLS_SCHEMA`` and ``MAX_TOOL_CALLS``
 and routes each emitted call through ``dispatch(name, args)``.
@@ -66,6 +71,7 @@ import counters
 import docs
 import health
 import mail
+import schedule
 import skills
 import tasks
 import ui
@@ -303,6 +309,23 @@ def task_origin(origin: str):
         yield
     finally:
         _origin = prev
+
+
+# Only his friend puts things on the schedule: a mail turn (and a resume of the
+# task an email started) can't, however the email is worded. loop._mail_turn
+# runs its reply inside mail_turn().
+_in_mail_turn = False
+
+
+@contextlib.contextmanager
+def mail_turn():
+    """Inside the block, remind and schedule_task refuse."""
+    global _in_mail_turn
+    prev, _in_mail_turn = _in_mail_turn, True
+    try:
+        yield
+    finally:
+        _in_mail_turn = prev
 
 
 def _list_item(text: str) -> dict | None:
@@ -772,6 +795,26 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     _fn("unblock_task",
         "Unblock a blocked task by number so you pick it up again.",
         {"number": _i("Task number from the list.")}, ["number"]),
+    _fn("remind",
+        "Remind your friend of something at a time: you'll say it aloud then. Only "
+        "when your friend asks for a reminder.",
+        {"what": _s("What to say, short, e.g. \"call Mom\"."),
+         "when": _s("Your friend's words for the time, as said: \"3pm\", \"tomorrow "
+                    "9am\", \"in 20 minutes\", \"Monday 8am\". Never a date stamp."),
+         "repeat": _s("Optional, only if asked: \"daily\", \"weekdays\", \"weekly on "
+                      "Monday\", \"monthly on the 1st\".")},
+        ["what", "when"]),
+    _fn("schedule_task",
+        "Put a job on your schedule: at that time you'll start it and work it like any "
+        "task. Only when your friend asks for it.",
+        {"task": _s("The job, one short line, e.g. \"do the morning briefing\"."),
+         "when": _s("Your friend's words for the time, as for remind."),
+         "repeat": _s("Optional, as for remind.")},
+        ["task", "when"]),
+    _fn("list_schedule", "What's on your schedule: reminders and scheduled jobs, numbered."),
+    _fn("cancel_schedule",
+        "Cancel reminders or scheduled jobs by their numbers from list_schedule.",
+        {"numbers": _a("Numbers from list_schedule.", {"type": "integer"})}, ["numbers"]),
     _fn("check_health",
         "Your own vitals: CPU, memory, disk, ears, voice, memory servers, network. "
         "Use when asked how you're feeling or something seems slow or broken - not "
@@ -1221,6 +1264,58 @@ def _tool_unblock_task(args: dict[str, Any]) -> str:
     tasks.unblock(t["id"])
     why = f" It was blocked by: {t['blocked_reason']}." if t["blocked_reason"] else ""
     return f"Unblocked: {t['text']}.{why}"
+
+
+def _schedule_refused() -> str:
+    """Why a new schedule entry is refused now, or "". Only his friend
+    schedules: never in a mail turn, nor while working a task an email started."""
+    cur = _current()
+    if _in_mail_turn or (cur and str(cur.get("origin") or "").startswith("email from")):
+        return ("Not scheduled: only my friend can put things on my schedule, and this "
+                "came from an email. Mention it in the reply instead.")
+    return ""
+
+
+def _add_schedule(kind: str, text: Any, args: dict[str, Any]) -> str:
+    refused = _schedule_refused()
+    if refused:
+        return refused
+    try:
+        e = schedule.add(kind, _line(text), str(args.get("when") or ""),
+                         str(args.get("repeat") or ""), origin="friend")
+    except schedule.WhenError as err:
+        return f"Not scheduled. {err}"
+    what = "Reminder set" if kind == "reminder" else "Scheduled"
+    rep = schedule.spoken_repeat(e["repeat"])
+    return (f"{what} for {schedule.spoken_when(e['due_at'])}"
+            f"{', then ' + rep if rep else ''}: {e['text']}. Say the time back to my friend.")
+
+
+def _tool_remind(args: dict[str, Any]) -> str:
+    return _add_schedule("reminder", args.get("what"), args)
+
+
+def _tool_schedule_task(args: dict[str, Any]) -> str:
+    return _add_schedule("task", args.get("task"), args)
+
+
+def _tool_list_schedule(args: dict[str, Any]) -> str:
+    items = schedule.upcoming()
+    if not items:
+        return "Nothing on my schedule."
+    return "\n".join(f"{i}. {schedule.describe(e)}" for i, e in enumerate(items, 1))
+
+
+def _tool_cancel_schedule(args: dict[str, Any]) -> str:
+    items = schedule.upcoming()
+    nums = [n for n in _task_numbers(args) if 1 <= n <= len(items)]
+    if not nums:
+        return (f"Say which by number from list_schedule - there are {len(items)}."
+                if items else "Nothing on my schedule to cancel.")
+    picked = [items[n - 1] for n in dict.fromkeys(nums)]
+    n = schedule.cancel([e["id"] for e in picked])
+    gone = "; ".join(e["text"] for e in picked)
+    return f"Cancelled {n}: {gone}. {len(items) - n} left on my schedule."
 
 
 def _tool_check_health(args: dict[str, Any]) -> str:
@@ -2234,6 +2329,10 @@ _HANDLERS = {
     "plan_task": _tool_plan_task,
     "ask_friend": _tool_ask_friend,
     "unblock_task": _tool_unblock_task,
+    "remind": _tool_remind,
+    "schedule_task": _tool_schedule_task,
+    "list_schedule": _tool_list_schedule,
+    "cancel_schedule": _tool_cancel_schedule,
     "check_health": _tool_check_health,
     "save_memory": _tool_save_memory,
     "quick_search": _tool_quick_search,
