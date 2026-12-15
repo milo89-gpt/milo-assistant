@@ -1,0 +1,271 @@
+"""Milo's task store: one SQLite file at ``data/tasks.db``.
+
+Replaces ``data/tasks.json``. The old file is read once, on the first start
+that finds it, and renamed to ``tasks.json.migrated`` so nothing is lost and it
+is never read twice (a ``meta`` row guards that too, in case the rename fails).
+
+**Stdlib only, and zero project imports**, the rule ``contacts.py`` and
+``counters.py`` follow: this module must never import ``memory`` or ``loop``. A
+task lookup runs on every prompt build and has no business failing because an
+embedding server is down. It also prints nothing; ``tools.py`` does the talking.
+
+The shape is the whole task record, so later work (reminders, scheduled jobs, a
+plan before acting) hangs off it without a schema change:
+
+- ``tasks``: one row per task. ``status`` is ``open``, ``working``, ``blocked``
+  or ``done``. A done task stays (``closed_at`` set), so finishing never loses
+  what was done. ``position`` orders the list; it is a REAL so a task can go in
+  front of the others without renumbering.
+- ``steps``: a task's ordered steps, ``n`` from 1. ``done`` marks a ticked one.
+- ``meta``: small key/value state (the JSON migration flag).
+
+Short-lived connection per call, same as ``contacts._get_db``: ``tools.dispatch``
+runs each tool call on its own thread.
+
+Configuration, optional, read once at import:
+
+- ``MILO_TASKS_DB`` -- path to the database file. Default: ``data/tasks.db`` at
+  the repo root, next to where ``tasks.json`` always lived.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import sqlite3
+from collections.abc import Iterator, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+# Where the task store lives. The smoke tests redirect this symbol directly,
+# which works because every function reads the global at call time. The old
+# tasks.json is looked for next to it, so a redirect moves both.
+DB_PATH = Path(os.environ.get("MILO_TASKS_DB")
+               or (Path(__file__).resolve().parents[2] / "data" / "tasks.db")).expanduser()
+
+STATUSES = ("open", "working", "blocked", "done")
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (
+    id             INTEGER PRIMARY KEY,
+    text           TEXT    NOT NULL,
+    done_when      TEXT    NOT NULL DEFAULT '',
+    status         TEXT    NOT NULL DEFAULT 'open'
+                   CHECK (status IN ('open', 'working', 'blocked', 'done')),
+    origin         TEXT    NOT NULL DEFAULT 'friend',
+    fails          INTEGER NOT NULL DEFAULT 0,
+    blocked_reason TEXT    NOT NULL DEFAULT '',
+    result         TEXT    NOT NULL DEFAULT '',
+    position       REAL    NOT NULL,
+    created_at     TEXT    NOT NULL,
+    closed_at      TEXT
+);
+CREATE INDEX IF NOT EXISTS tasks_by_status ON tasks (status, position);
+CREATE TABLE IF NOT EXISTS steps (
+    task_id INTEGER NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+    n       INTEGER NOT NULL,
+    text    TEXT    NOT NULL,
+    done    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (task_id, n)
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+_SCHEMA_READY: set[str] = set()
+
+# What the last schema bootstrap did with tasks.json, for tools.py to report:
+# (tasks carried over, where the old file went). None when there was no file.
+last_migration: tuple[int, str] | None = None
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def legacy_json_path() -> Path:
+    return DB_PATH.with_name("tasks.json")
+
+
+def _migrated_name(src: Path) -> Path:
+    """tasks.json.migrated, or .migrated.2, .3 ... so an older copy is never overwritten."""
+    dst = src.with_name(src.name + ".migrated")
+    n = 2
+    while dst.exists():
+        dst = src.with_name(f"{src.name}.migrated.{n}")
+        n += 1
+    return dst
+
+
+def _migrate_json(conn: sqlite3.Connection) -> int | None:
+    """Copy tasks.json into the tables, once. Returns how many tasks came over,
+    or None when there was nothing to do. Runs inside the bootstrap transaction:
+    a failure part-way leaves the database as it was and the file in place."""
+    src = legacy_json_path()
+    if not src.exists():
+        return None
+    if conn.execute("SELECT 1 FROM meta WHERE key = 'json_migrated'").fetchone():
+        return None
+    try:
+        raw = json.loads(src.read_text("utf-8"))
+    except (OSError, ValueError):
+        raw = []        # unreadable: the old code treated it as empty too; the file is kept
+    items = [t for t in raw if isinstance(t, dict) and t.get("text")] \
+        if isinstance(raw, list) else []
+    pos = conn.execute("SELECT COALESCE(MAX(position), 0) FROM tasks").fetchone()[0]
+    now = _now_iso()
+    for t in items:
+        pos += 1
+        blocked = bool(t.get("blocked"))
+        cur = conn.execute(
+            "INSERT INTO tasks (text, status, fails, position, created_at) VALUES (?, ?, ?, ?, ?)",
+            (str(t["text"]), "blocked" if blocked else "open",
+             int(t.get("fails") or 0), pos, now))
+        done = [str(s) for s in (t.get("done") or []) if str(s).strip()]
+        conn.executemany("INSERT INTO steps (task_id, n, text, done) VALUES (?, ?, ?, 1)",
+                         [(cur.lastrowid, n, s) for n, s in enumerate(done, 1)])
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('json_migrated', ?)", (now,))
+    return len(items)
+
+
+def _init_schema() -> None:
+    """Bootstrap the DB file once per *path* per process, like contacts.py: the
+    smoke tests redirect DB_PATH, and a bool would hand the new path an empty file."""
+    global last_migration
+    key = str(DB_PATH)
+    if key in _SCHEMA_READY:
+        return
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(key)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(_SCHEMA)
+        moved = _migrate_json(conn)
+        conn.commit()
+    finally:
+        conn.close()
+    _SCHEMA_READY.add(key)
+    if moved is not None:
+        src = legacy_json_path()
+        try:
+            dst = _migrated_name(src)
+            src.rename(dst)
+            last_migration = (moved, str(dst))
+        except OSError:
+            last_migration = (moved, str(src))   # the meta row keeps it from coming in twice
+
+
+@contextlib.contextmanager
+def _get_db() -> Iterator[sqlite3.Connection]:
+    _init_schema()
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def _row(conn: sqlite3.Connection, r: sqlite3.Row) -> dict[str, Any]:
+    t = dict(r)
+    t["blocked"] = t["status"] == "blocked"
+    t["steps"] = [dict(s) for s in conn.execute(
+        "SELECT n, text, done FROM steps WHERE task_id = ? ORDER BY n", (t["id"],))]
+    t["done"] = [s["text"] for s in t["steps"] if s["done"]]
+    return t
+
+
+# ---------------------------------------------------------------------------
+# Reads
+# ---------------------------------------------------------------------------
+
+
+def listed() -> list[dict[str, Any]]:
+    """Every task that isn't done, in list order (blocked ones included)."""
+    with _get_db() as conn:
+        rows = conn.execute("SELECT * FROM tasks WHERE status <> 'done' "
+                            "ORDER BY position, id").fetchall()
+        return [_row(conn, r) for r in rows]
+
+
+def get(task_id: int) -> dict[str, Any] | None:
+    with _get_db() as conn:
+        r = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return _row(conn, r) if r else None
+
+
+def count() -> int:
+    with _get_db() as conn:
+        return conn.execute("SELECT COUNT(*) FROM tasks WHERE status <> 'done'").fetchone()[0]
+
+
+# ---------------------------------------------------------------------------
+# Writes
+# ---------------------------------------------------------------------------
+
+
+def add(texts: Sequence[str], origin: str = "friend") -> list[int]:
+    """Append tasks to the end of the list, in order. Returns their ids."""
+    ids = []
+    with _get_db() as conn:
+        pos = conn.execute("SELECT COALESCE(MAX(position), 0) FROM tasks").fetchone()[0]
+        now = _now_iso()
+        for text in texts:
+            pos += 1
+            cur = conn.execute(
+                "INSERT INTO tasks (text, origin, position, created_at) VALUES (?, ?, ?, ?)",
+                (text, origin, pos, now))
+            ids.append(cur.lastrowid)
+    return ids
+
+
+def finish(task_ids: Sequence[int], result: str = "") -> int:
+    """Mark tasks done. The rows stay. Returns how many were open."""
+    with _get_db() as conn:
+        cur = conn.executemany(
+            "UPDATE tasks SET status = 'done', result = ?, closed_at = ? "
+            "WHERE id = ? AND status <> 'done'",
+            [(result, _now_iso(), i) for i in task_ids])
+        return cur.rowcount
+
+
+def strike(task_id: int, max_fails: int) -> bool:
+    """One more failure against a task. Returns True if that blocked it."""
+    with _get_db() as conn:
+        conn.execute("UPDATE tasks SET fails = fails + 1 WHERE id = ?", (task_id,))
+        conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ? AND fails >= ?",
+                     (task_id, max_fails))
+        r = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return bool(r) and r["status"] == "blocked"
+
+
+def unblock(task_id: int) -> None:
+    with _get_db() as conn:
+        conn.execute("UPDATE tasks SET status = 'open', fails = 0, blocked_reason = '' "
+                     "WHERE id = ? AND status = 'blocked'", (task_id,))
+
+
+def add_done_step(task_id: int, text: str, cap: int) -> list[str]:
+    """Record a finished step (once), keep the newest `cap`, and return the
+    task's finished steps in order."""
+    with _get_db() as conn:
+        if not conn.execute("SELECT 1 FROM steps WHERE task_id = ? AND text = ? AND done = 1",
+                            (task_id, text)).fetchone():
+            n = conn.execute("SELECT COALESCE(MAX(n), 0) + 1 FROM steps WHERE task_id = ?",
+                             (task_id,)).fetchone()[0]
+            conn.execute("INSERT INTO steps (task_id, n, text, done) VALUES (?, ?, ?, 1)",
+                         (task_id, n, text))
+            done = [r["n"] for r in conn.execute(
+                "SELECT n FROM steps WHERE task_id = ? AND done = 1 ORDER BY n", (task_id,))]
+            if len(done) > cap:
+                conn.executemany("DELETE FROM steps WHERE task_id = ? AND n = ?",
+                                 [(task_id, n) for n in done[:len(done) - cap]])
+        return [r["text"] for r in conn.execute(
+            "SELECT text FROM steps WHERE task_id = ? AND done = 1 ORDER BY n", (task_id,))]

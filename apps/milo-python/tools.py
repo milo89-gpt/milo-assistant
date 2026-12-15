@@ -63,6 +63,7 @@ import docs
 import health
 import mail
 import skills
+import tasks
 import ui
 
 
@@ -142,33 +143,27 @@ _set_notes: dict[str, list[str]] = {}
 # The task list: add_task appends, in order. The first unblocked item is the
 # current task whenever set_task hasn't set one. A task the resume loop gives up
 # on TASK_MAX_FAILS times is blocked by code (he can't block one himself), and
-# stays skipped until he unblocks it. Kept in data/tasks.json across restarts.
-TASKS_FILE = Path(__file__).resolve().parents[2] / "data" / "tasks.json"
+# stays skipped until he unblocks it. Kept in data/tasks.db (tasks.py) across
+# restarts; a finished one is marked done there, not deleted.
 TASK_MAX_FAILS = 3
 MAX_TASKS = 30
-_tasks: list[dict] = []   # {"text", "fails", "blocked"}
-_tasks_loaded = False
 _list_paused = False      # a mail turn hides the list, so its set_task task stands alone
 
 
 def _load_tasks() -> list[dict]:
-    global _tasks, _tasks_loaded
-    if not _tasks_loaded:
-        _tasks_loaded = True
-        try:
-            _tasks = [t for t in json.loads(TASKS_FILE.read_text("utf-8"))
-                      if isinstance(t, dict) and t.get("text")]
-        except (OSError, ValueError):
-            _tasks = []
-    return _tasks
-
-
-def _save_tasks() -> None:
+    """The list as tasks.py stores it: open and blocked tasks, in order. A store
+    that can't be read is an empty list, as a bad tasks.json was: this runs on
+    every prompt build, so it must not raise."""
     try:
-        TASKS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        TASKS_FILE.write_text(json.dumps(_tasks, indent=1), "utf-8")
-    except OSError as e:
-        ui.warn(f"task list not saved: {e}")
+        listed = tasks.listed()
+    except (sqlite3.Error, OSError) as e:
+        ui.warn_once("task-store", f"task list not readable: {type(e).__name__}: {e}")
+        return []
+    if tasks.last_migration:
+        n, where = tasks.last_migration
+        tasks.last_migration = None
+        ui.note(f"task list moved to tasks.db: {n} task{'s' if n != 1 else ''}, old file kept as {where}")
+    return listed
 
 
 def pause_list(on: bool) -> None:
@@ -179,16 +174,18 @@ def pause_list(on: bool) -> None:
 def _current() -> dict | None:
     if _list_paused:
         return None
-    return next((t for t in _load_tasks() if not t.get("blocked")), None)
+    return next((t for t in _load_tasks() if not t["blocked"]), None)
 
 
 def get_task() -> str:
+    if _task:
+        return _task
     cur = _current()
-    return _task or (cur["text"] if cur else "")
+    return cur["text"] if cur else ""
 
 
 def _list_item(text: str) -> dict | None:
-    return next((t for t in _load_tasks() if t["text"] == text and not t.get("blocked")), None)
+    return next((t for t in _load_tasks() if t["text"] == text and not t["blocked"]), None)
 
 
 def is_list_task(text: str) -> bool:
@@ -197,7 +194,7 @@ def is_list_task(text: str) -> bool:
 
 def strikes(text: str) -> int:
     t = _list_item(text)
-    return t.get("fails", 0) if t else 0
+    return t["fails"] if t else 0
 
 
 def fail_task(text: str) -> bool:
@@ -205,18 +202,11 @@ def fail_task(text: str) -> bool:
     t = _list_item(text)
     if t is None:
         return False   # a set_task task, not a list one
-    t["fails"] = t.get("fails", 0) + 1
-    t["blocked"] = t["fails"] >= TASK_MAX_FAILS
-    _save_tasks()
-    return t["blocked"]
-
-
-def _notes() -> list[str] | None:
-    """The current task's steps list (created on demand), or None with no task."""
-    if _task:
-        return _set_notes.setdefault(_task, [])
-    cur = _current()
-    return cur.setdefault("done", []) if cur else None
+    try:
+        return tasks.strike(t["id"], TASK_MAX_FAILS)
+    except (sqlite3.Error, OSError) as e:   # called from the loop, not dispatch
+        ui.warn(f"task strike not saved: {e}")
+        return False
 
 
 def progress_line() -> str:
@@ -227,7 +217,7 @@ def progress_line() -> str:
 
 def tasks_line() -> str:
     """The list for the system prompt, numbered as the tools take them."""
-    items = [f"{i}. {t['text']}" + (" (blocked)" if t.get("blocked") else "")
+    items = [f"{i}. {t['text']}" + (" (blocked)" if t["blocked"] else "")
              for i, t in enumerate(_load_tasks(), 1)]
     return "My task list: " + "; ".join(items) + "." if items else ""
 
@@ -541,7 +531,7 @@ def _tool_set_task(args: dict[str, Any]) -> str:
     if cur and not _task:
         # The list item is the task. A second one on top would shadow it, and an
         # empty set_task doesn't say which task is done.
-        n = _tasks.index(cur) + 1
+        n = [t["id"] for t in _load_tasks()].index(cur["id"]) + 1
         return (f"I'm on task {n} from my task list, '{cur['text']}'. set_task doesn't "
                 f"change or clear it - when it's done, call clear_tasks with [{n}].")
     task = set_task_text(text)
@@ -563,8 +553,7 @@ def _tool_add_task(args: dict[str, Any]) -> str:
         return "Nothing added - no tasks given, or the list is full."
     if not _list_paused:
         drop_task()   # the list replaces a set_task task, or clearing it would leave the list
-    _tasks.extend({"text": t, "fails": 0, "blocked": False} for t in new)
-    _save_tasks()
+    tasks.add(new)
     for t in new:
         _remember_task(f"task-list-{int(datetime.now().timestamp())}-{uuid.uuid4().hex[:4]}",
                        f"Task added to my list: {t}", 0.7, "task list", t)
@@ -572,41 +561,41 @@ def _tool_add_task(args: dict[str, Any]) -> str:
 
 
 def _tool_clear_tasks(args: dict[str, Any]) -> str:
-    global _tasks
     nums = set(_task_numbers(args))
-    before = len(_load_tasks())
+    listed = _load_tasks()
+    before = len(listed)
     if not nums & set(range(1, before + 1)):
         return f"Say which task to clear by its number - the list has {before}."
-    _tasks = [t for i, t in enumerate(_tasks, 1) if i not in nums]
-    _save_tasks()
-    return f"Cleared {before - len(_tasks)}. {len(_tasks)} left."
+    cleared = tasks.finish([t["id"] for i, t in enumerate(listed, 1) if i in nums])
+    return f"Cleared {cleared}. {before - cleared} left."
 
 
 def _tool_note_progress(args: dict[str, Any]) -> str:
     step = " ".join(str(args.get("step") or "").split())[:MAX_TASK_CHARS]
     if not step:
         return "Nothing noted - say what step got done."
-    notes = _notes()
-    if notes is None:
-        return "No task in progress, so there's nothing to note it against."
-    if step not in notes:
-        notes.append(step)
-        del notes[:-MAX_NOTES]
-        if not _task:
-            _save_tasks()
+    if _task:
+        notes = _set_notes.setdefault(_task, [])
+        if step not in notes:
+            notes.append(step)
+            del notes[:-MAX_NOTES]
+    else:
+        cur = _current()
+        if cur is None:
+            return "No task in progress, so there's nothing to note it against."
+        notes = tasks.add_done_step(cur["id"], step, MAX_NOTES)
     return f"Noted. {len(notes)} step{'s' if len(notes) != 1 else ''} done on: {get_task()}"
 
 
 def _tool_unblock_task(args: dict[str, Any]) -> str:
     nums = _task_numbers({"numbers": args.get("number")})
-    tasks = _load_tasks()
-    if not nums or not 1 <= nums[0] <= len(tasks):
-        return f"No task {args.get('number')!r} - the list has {len(tasks)}."
-    t = tasks[nums[0] - 1]
-    if not t.get("blocked"):
+    listed = _load_tasks()
+    if not nums or not 1 <= nums[0] <= len(listed):
+        return f"No task {args.get('number')!r} - the list has {len(listed)}."
+    t = listed[nums[0] - 1]
+    if not t["blocked"]:
         return f"'{t['text']}' isn't blocked."
-    t["blocked"], t["fails"] = False, 0
-    _save_tasks()
+    tasks.unblock(t["id"])
     return f"Unblocked: {t['text']}"
 
 

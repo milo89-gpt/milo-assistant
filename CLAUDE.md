@@ -121,6 +121,7 @@ check lives in `llm.configured()`, called from `main()`.
 | `models/` | All gguf + STT/TTS model files. |
 | `data/memory.db` | SQLite hot tier. |
 | `data/contacts.db` | SQLite contact book. A separate file from `memory.db` on purpose, and ships with one seeded contact. See [Contacts](#contacts). |
+| `data/tasks.db` | SQLite task store (`tasks.py`: `tasks`, `steps`, `meta`). Replaced `data/tasks.json`, which is read once on first start and kept as `tasks.json.migrated`. See [Working task and tool trail](#working-task-and-tool-trail-long-tool-runs). |
 | `data/last_wake` | Epoch float of the last wake, for the temporal context line. Git-ignored. |
 | `data/model` | The `/model` pick as one `provider/id` line. Git-ignored. |
 | `data/chroma/` | Chroma persistent dirs for `hot_memories` and `cold_memories` collections. |
@@ -538,7 +539,7 @@ Memory can't help: it's written at sleep and read at startup. Two session-scoped
   twice. Cleared in `_on_sleep_or_exit`. `CONTINUE_NUDGE` has him check first whether the
   task is already finished and, if so, only clear it.
 - **Task list** (`add_task` / `clear_tasks` / `unblock_task`, state in `tools._tasks`,
-  saved to `data/tasks.json`, kept across sleep and restarts): tasks run in the order
+  saved to `data/tasks.db` by `tasks.py`, kept across sleep and restarts): tasks run in the order
   added. When `set_task` hasn't set one, the first **unblocked** list item is the
   task, so rounds and resume pick it up on their own. **Finishing one means
   naming it**: `clear_tasks` takes required `numbers`, and an empty or
@@ -562,8 +563,8 @@ Memory can't help: it's written at sleep and read at startup. Two session-scoped
   step of the current task, and `tools.progress_line()` shows them after
   `Working on:` as `Done so far: ...`. This fixes repeated work on resume: the trail
   is trimmed, and "don't redo steps" in the nudges did nothing without a record.
-  A list task keeps its steps in its own entry (`done`, saved in `tasks.json`,
-  gone with `clear_tasks`). A `set_task` task keeps them in `tools._set_notes` by
+  A list task keeps its steps in its own entry (ticked rows in the `steps` table,
+  kept when `clear_tasks` marks the task done). A `set_task` task keeps them in `tools._set_notes` by
   its text: cleared with the task, kept through the mail turn's drop and restore,
   and forgotten on sleep (`drop_task(forget=True)`). Capped at `MAX_NOTES` (25),
   newest kept, and a repeated step is stored once.
@@ -1838,6 +1839,8 @@ intentionally a separate file.
   `_smoke_skills.py` — offline, temp-dir redirected, safe anytime.
 - After touching `_reply`, `_next_batch`, `_batch_messages`, or the resume path
   (`_can_resume` / `_resume_task` / `_friend_turn`), run `_smoke_batches.py` — offline (LLM, TTS, and dispatch faked), safe anytime.
+- After touching `tasks.py` or the task tools, run `_smoke_tasks.py` and
+  `_smoke_batches.py` — both offline, and both redirect `tasks.DB_PATH` to a temp dir.
 - After touching `contacts.py` or the contact tools, run `_smoke_contacts.py` —
   it's offline, redirects `contacts.DB_PATH` to a temp dir, and asserts the real
   `data/contacts.db` is untouched, so it's safe to run anytime.
