@@ -239,11 +239,36 @@ GOODNIGHT_PROMPT = (
     "own snarky voice before you go."
 )
 
-# In-session rolling history: how many prior (user, assistant) pairs to ship
-# to the LLM alongside the current user message. _history itself stays
-# unbounded inside an awake session so the memory writer sees the full
-# transcript at sleep; this only governs what the LLM sees per turn.
+# In-session rolling history, by size: each turn ships the exchanges since
+# _history_start word for word, up to HISTORY_MAX_CHARS together with the note.
+# Past that, once he has answered, the oldest half of them is folded in the
+# background (compress_old) into a few first-person lines, the note, kept at the
+# top of history until he sleeps. A finished fold only lands at the start of a
+# turn, so the start of the request stays the same within a turn and between
+# folds (cacheable). _history itself stays unbounded inside an awake session so
+# the memory writer sees the full transcript at sleep; this only governs what
+# the LLM sees per turn.
+HISTORY_MAX_CHARS = 4000        # note + word-for-word exchanges sent each turn
+HISTORY_NOTE_MAX_CHARS = 1000   # the note on its own
+HISTORY_NOTE_LINES = 8          # lines one summary may write
+HISTORY_NOTE_MAX_TOKENS = 512   # the summary's output cap (reasoning counts against it)
+HISTORY_NOTE_TIMEOUT_S = 20
+HISTORY_NOTE_PROMPT = (
+    "I'm keeping a short note of a long talk with my friend, so I don't lose the start of it.\n"
+    "My note so far:\n{note}\n\n"
+    "The older part of the talk, to fold into the note:\n{talk}\n\n"
+    "Rewrite the note as up to {n} short lines in my own words, first person "
+    "(e.g. \"Earlier we talked about the trip to Denver\", \"My friend's dog is called Biscuit\"). "
+    "Keep every name, number, date and decision from the note and the talk; drop small talk. "
+    'JSON: {{"note": [...]}}')
+# Fallback while no fold has landed, or the summary failed: the old cut, the last
+# HISTORY_TURN_PAIRS prior exchanges plus the current one.
 HISTORY_TURN_PAIRS = 10
+_history_note: list[str] = []   # older exchanges, folded into a few lines
+_history_start = 0              # _history index where the word-for-word part starts
+_history_gen = 0                # bumped at sleep, so a fold still running is dropped
+_fold_thread: threading.Thread | None = None
+_fold_done: tuple | None = None # (gen, start, note, messages folded), for the next turn
 
 # Tool trail: tool calls and results never reach _history, so after a long run
 # the next turn has no idea what was done. Each assistant entry instead carries a
@@ -709,8 +734,10 @@ def _check_scripts_and_wake() -> bool:
 
 
 def _recent_history_messages() -> list[dict]:
-    """Last `HISTORY_TURN_PAIRS` prior pairs from `_history`, plus the current
-    user message (which the caller is expected to have already appended).
+    """The note (if any), then the exchanges since `_history_start` word for word,
+    ending with the current user message (which the caller is expected to have
+    already appended). Over HISTORY_MAX_CHARS -- no fold has landed yet, or the
+    summary failed -- it falls back to the last HISTORY_TURN_PAIRS prior pairs.
 
     `_history` only contains final clean user/assistant text — never tool
     calls or tool results — so this list is safe to feed straight into the
@@ -718,14 +745,86 @@ def _recent_history_messages() -> list[dict]:
     """
     if not _history:
         return []
-    max_msgs = 2 * HISTORY_TURN_PAIRS + 1
-    out = []
-    for m in _history[-max_msgs:]:
+    exchanges = _history_exchanges()
+    note = _note_message(_history_note)
+    if len(note) + len("\n".join(map(_exchange_text, exchanges))) > HISTORY_MAX_CHARS:
+        exchanges = exchanges[-(HISTORY_TURN_PAIRS + 1):]
+    out = [{"role": "assistant", "content": note}] if note else []
+    return out + [m for ex in exchanges for m in ex]
+
+
+def _history_exchanges() -> list[list[dict]]:
+    """`_history` from `_history_start` as exchanges -- a user message and what
+    followed it -- each message ready to send (trail folded in). A fold takes
+    whole exchanges, never part of one."""
+    out: list[list[dict]] = []
+    for m in _history[_history_start:]:
         content = m["content"]
         if m.get("trail"):
             content = f"{content}\n(What I did: {m['trail']})".strip()
-        out.append({"role": m["role"], "content": content})
+        if m["role"] == "user" or not out:
+            out.append([])
+        out[-1].append({"role": m["role"], "content": content})
     return out
+
+
+def _exchange_text(ex: list[dict]) -> str:
+    return "\n".join(f"{'Friend' if m['role'] == 'user' else 'Me'}: {m['content']}" for m in ex)
+
+
+def _note_message(note: list[str]) -> str:
+    return f"(Earlier in this talk: {' '.join(note)})" if note else ""
+
+
+def _summarize_history(note: list[str], old: list[str]) -> list[str]:
+    """compress_old's summary for the conversation: one small JSON request, no
+    system prompt and no tool schemas, that rewrites the note with the oldest
+    exchanges folded in. Raises on any failure; compress_old falls back."""
+    prompt = HISTORY_NOTE_PROMPT.format(note="\n".join(note) or "(nothing yet)",
+                                        talk="\n".join(old), n=HISTORY_NOTE_LINES)
+    # background=True (#20, PR #31) goes here once that's in this branch's base.
+    obj = chat_once_json([{"role": "user", "content": prompt}],
+                         max_tokens=HISTORY_NOTE_MAX_TOKENS, timeout=HISTORY_NOTE_TIMEOUT_S)
+    lines = obj.get("note") if isinstance(obj, dict) else None
+    if not isinstance(lines, list) or not any(isinstance(x, str) and x.strip() for x in lines):
+        raise ValueError("no note in the reply")
+    return lines[:HISTORY_NOTE_LINES]
+
+
+def _start_history_fold() -> None:
+    """After he has answered: if history has passed HISTORY_MAX_CHARS, fold its
+    oldest exchanges into the note in the background. Never waits and never
+    raises; the result lands at the next turn's start (_apply_history_fold)."""
+    global _fold_thread
+    if _fold_thread is not None and _fold_thread.is_alive():
+        return
+    exchanges = _history_exchanges()
+    items = [_exchange_text(ex) for ex in exchanges]
+    room = HISTORY_MAX_CHARS - len(_note_message(_history_note))
+    if len(items) < 2 or len("\n".join(items)) <= room:
+        return
+    gen, start, note = _history_gen, _history_start, list(_history_note)
+
+    def _run():
+        global _fold_done
+        new, n = compress_old(items, room, [], lambda old: _summarize_history(note, old),
+                              facts_max=HISTORY_NOTE_MAX_CHARS, sep="\n")
+        if n and new:
+            _fold_done = (gen, start, new, sum(len(ex) for ex in exchanges[:n]))
+
+    _fold_thread = threading.Thread(target=_run, name="history-fold", daemon=True)
+    _fold_thread.start()
+
+
+def _apply_history_fold() -> None:
+    """At a turn's start only: take a finished fold, if one is waiting and still
+    matches (no sleep since, same start). A fold still running is left alone."""
+    global _fold_done, _history_note, _history_start
+    if _fold_thread is None or _fold_thread.is_alive() or _fold_done is None:
+        return
+    (gen, start, note, n_msgs), _fold_done = _fold_done, None
+    if gen == _history_gen and start == _history_start:
+        _history_note, _history_start = note, start + n_msgs
 
 
 def _trail_item(name: str, args: str, result: str, failed: bool) -> str:
@@ -992,6 +1091,8 @@ def reply(transcript: str, *, resume: bool = False, patient: bool = False) -> st
         # blocks on its player thread's join() until audio_q has drained, so we
         # cannot reach this finally while sound is still coming out.
         ui.turn_time(time.monotonic() - t0)
+    if result != "sleep":
+        _start_history_fold()   # between turns, after he has answered
     return result
 
 
@@ -1283,6 +1384,7 @@ def _reply(transcript: str) -> None:
     global _turn_calls, _turn_failed, _seeded_task, _run_log, _run_facts
     _turn_calls = _turn_failed = 0
     counters.bump(counters.TURNS)
+    _apply_history_fold()   # only here, so every round of a turn sees the same history
     if _resuming:
         # A continuation of the same job: the nudge goes to the model but never
         # into _history, so the memory writer never sees it.
@@ -1677,7 +1779,11 @@ def _mail_turn(item: dict) -> None:
 def _on_sleep_or_exit() -> None:
     """Drain `_history` into a memory summary. Called at sleep + at loop exit."""
     global _history, _resumes, _resume_blocked, _seeded_task, _run_log, _run_facts
+    global _history_note, _history_start, _history_gen, _fold_done
     _resumes, _resume_blocked = 0, False
+    # The note ends with the talk; a fold still running is dropped by the gen bump.
+    _history_note, _history_start, _fold_done = [], 0, None
+    _history_gen += 1
     _run_log, _run_facts = [], []   # the job's step log and facts end with the task
     tools.drop_task(forget=True)  # set_task is session-scoped; the task list is kept
     tools.reset_groups()          # tool groups stick for a job, never past sleep
