@@ -530,6 +530,7 @@ SCRIPT: list = []
 
 
 QUIET_STATE: list[tuple] = []   # (llm.PATIENT, tools.friend_present) during the turn
+REPLY_CTX: list = []            # #18's reply context for his friend during the turn
 
 
 def scripted_reply(text, *, resume=False, patient=False):
@@ -537,6 +538,7 @@ def scripted_reply(text, *, resume=False, patient=False):
     counters.bump(counters.TURNS)
     DURING.append((loop._silent, selfwake.quiet(), tools.get_task()))
     QUIET_STATE.append((loop.llm.PATIENT, tools.friend_present))
+    REPLY_CTX.append(tools.reply_context_for(FRIEND))
     for step in SCRIPT:
         OUTS.append(step())
     if tools._sleep_requested:
@@ -647,6 +649,9 @@ check("one turn with the answer, not the contact-mail nudge",
       and "An email just arrived" not in REPLIES[0], REPLIES)
 check("worked quietly, on that task", DURING and DURING[0] == (True, True, "chase the Acme invoice"), DURING)
 check("no longer waiting", tasks.get(tid)["status"] == "open" and selfwake.waiting() == [])
+check("a send_email to his friend in that turn threads under the answer (#18)",
+      REPLY_CTX and (REPLY_CTX[-1] or {}).get("subject") == reply_msg["subject"], REPLY_CTX[-1:])
+check("... and only in that turn", tools.reply_context_for(FRIEND) is None)
 loop._on_sleep_or_exit()
 check("nothing more emailed", SENT == [], SENT)
 print("== an emailed answer also answers an ask_friend question (#12 x #7) ==")

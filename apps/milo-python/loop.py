@@ -2111,7 +2111,14 @@ def _answer_turn(task: dict, msg: dict) -> str | None:
     selfwake.take_answer(task)
     tools.focus_task(task["id"])
     _resumes = 0
-    go = reply(ANSWER_NUDGE.format(task=task["text"], body=msg.get("body") or "(empty)"))
+    # #18: a send_email back to his friend in this turn is a reply in the same
+    # thread, as in _mail_turn. tell_friend doesn't use it on purpose: its subject
+    # carries the kind and the [task N] tag, which a "Re:" subject would replace.
+    tools.set_reply_context(msg)
+    try:
+        go = reply(ANSWER_NUDGE.format(task=task["text"], body=msg.get("body") or "(empty)"))
+    finally:
+        tools.set_reply_context(None)
     _resume_blocked = _turn_interrupted or _turn_calls <= _turn_failed
     return go
 
