@@ -19,6 +19,12 @@ plan before acting) hangs off it without a schema change:
 - ``steps``: a task's ordered steps, ``n`` from 1. ``done`` marks a ticked one.
   ``planned`` marks a step of his plan (``plan_task``), as against a note of
   something done; ``fails`` counts the failures while it was the next step.
+- ``questions``: what Milo asked to get a stuck task going again (#12), and the
+  answer once it came. A task with an open question (no ``answered_at``) is
+  **waiting**: ``_row`` reports ``status = 'waiting'`` and ``waiting = True``. It
+  is kept apart from ``blocked`` in its own table rather than as a new status
+  value, because the ``tasks.status`` CHECK can't take one without rebuilding the
+  table; done tasks' questions go with them (cascade).
 - ``meta``: small key/value state: the JSON migration flag, and ``set_task_id``,
   the task ``set_task`` last made current (the one a later ``set_task`` rewords),
   and ``plan_nudged:<id>`` for a task already asked to write a plan.
@@ -86,6 +92,15 @@ CREATE TABLE IF NOT EXISTS steps (
     fails   INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (task_id, n)
 );
+CREATE TABLE IF NOT EXISTS questions (
+    id          INTEGER PRIMARY KEY,
+    task_id     INTEGER NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+    text        TEXT    NOT NULL,
+    asked_at    TEXT    NOT NULL,
+    answer      TEXT    NOT NULL DEFAULT '',
+    answered_at TEXT
+);
+CREATE INDEX IF NOT EXISTS questions_by_task ON questions (task_id, answered_at);
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -211,6 +226,18 @@ def _row(conn: sqlite3.Connection, r: sqlite3.Row) -> dict[str, Any]:
     t["steps"] = [dict(s) for s in conn.execute(
         "SELECT n, text, done, planned, fails FROM steps WHERE task_id = ? ORDER BY n", (t["id"],))]
     t["done"] = [s["text"] for s in t["steps"] if s["done"]]
+    q = [dict(r) for r in conn.execute(
+        "SELECT id, text, answer, answered_at FROM questions WHERE task_id = ? ORDER BY id",
+        (t["id"],))]
+    open_q = next((x for x in q if x["answered_at"] is None), None)
+    t["waiting"] = open_q is not None and t["status"] in ("open", "working")
+    t["question"] = open_q["text"] if open_q else ""
+    t["question_id"] = open_q["id"] if open_q else None
+    # The newest answer, for the prompt while he carries on ("" when unparked by hand).
+    answered = [x for x in q if x["answered_at"] is not None]
+    t["answered"] = answered[-1] if answered else None
+    if t["waiting"]:
+        t["status"] = "waiting"
     return t
 
 
@@ -363,6 +390,29 @@ def unblock(task_id: int) -> None:
     with _get_db() as conn:
         conn.execute("UPDATE tasks SET status = 'open', fails = 0, blocked_reason = '' "
                      "WHERE id = ? AND status = 'blocked'", (task_id,))
+
+
+def ask(task_id: int, text: str) -> int:
+    """Park a task on a question. Returns the question's id."""
+    with _get_db() as conn:
+        return conn.execute("INSERT INTO questions (task_id, text, asked_at) VALUES (?, ?, ?)",
+                            (task_id, text, _now_iso())).lastrowid
+
+
+def answer(task_id: int, text: str) -> bool:
+    """Answer a task's open question, which ends its wait. False if it had none."""
+    with _get_db() as conn:
+        return conn.execute("UPDATE questions SET answer = ?, answered_at = ? "
+                            "WHERE task_id = ? AND answered_at IS NULL",
+                            (text, _now_iso(), task_id)).rowcount > 0
+
+
+def waiting_count() -> int:
+    """Open tasks parked on a question."""
+    with _get_db() as conn:
+        return conn.execute("SELECT COUNT(DISTINCT q.task_id) FROM questions q JOIN tasks t "
+                            "ON t.id = q.task_id WHERE q.answered_at IS NULL "
+                            "AND t.status IN ('open', 'working')").fetchone()[0]
 
 
 def add_steps(task_id: int, texts: Sequence[str]) -> None:

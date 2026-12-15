@@ -154,9 +154,34 @@ _PROVES_DONE = {
     "rename_items": ("Renamed ",),
 }
 _TASK_TOOLS = frozenset({"set_task", "add_task", "clear_tasks", "note_progress",
-                         "plan_task", "unblock_task"})
+                         "plan_task", "unblock_task", "ask_friend"})
 _last_tool: tuple[str, str, bool] | None = None   # (name, result, failed)
 _pending_checks: dict[str, None] = {}
+
+# Ask when stuck (#12): ask_friend parks the current task on a question (a row
+# in tasks.questions) and it waits: no strikes, not resumed, not current. When
+# his friend is there he asks aloud, and the next thing his friend says is the
+# answer; otherwise the question is his first line when his friend next speaks.
+# A task that came from an email asks its sender instead, by email. The third
+# strike parks the task on a question built from what failed, instead of a bare
+# block (a bare block is still the fallback when the questions are full).
+MAX_OPEN_QUESTIONS = 3
+MAX_QUESTION_CHARS = 300
+friend_present = True      # off for a session with nobody there (#7 sets it)
+_asked_aloud: list[int] = []   # task ids asked aloud this session, newest last
+_just_asked = False            # asked aloud this turn: listen before resuming
+_strike_question = ""          # the question the last blocking strike parked
+_park_keep: int | None = None  # a parked task a mail turn may still work on (its answer came)
+_FAIL_VERBS = {
+    "read_file": "open the file", "check_files": "find it in my documents",
+    "send_email": "send the email", "read_email": "read my email",
+    "search_email": "find the email", "create_doc": "save the document",
+    "append_to_doc": "add to the document", "move_items": "move things",
+    "rename_items": "rename things", "create_folder": "make the folder",
+    "remove_folder": "remove the folder", "find_contact": "find the contact",
+    "pbi_mcp": "reach Poop Busters", "run_script": "run the script",
+    "recall": "check my memory", "quick_search": "search the web",
+}
 _STOP_WORDS = frozenset({"a", "an", "the", "to", "of", "and", "for", "in", "on", "at", "my",
                          "i", "it", "is", "with", "from", "by", "into", "all", "his", "her",
                          "them", "they", "this", "that", "these", "those", "me", "up"})
@@ -188,8 +213,9 @@ def _load_tasks() -> list[dict]:
 
 
 def _current() -> dict | None:
-    return next((t for t in _load_tasks() if not t["blocked"]
-                 and (_park_floor is None or t["id"] > _park_floor)), None)
+    return next((t for t in _load_tasks() if not t["blocked"] and not t["waiting"]
+                 and (_park_floor is None or t["id"] > _park_floor or t["id"] == _park_keep)),
+                None)
 
 
 def get_task() -> str:
@@ -248,22 +274,24 @@ def drop_task(forget: bool = False) -> str:
     return get_task()
 
 
-def park_tasks(origin: str) -> tuple:
+def park_tasks(origin: str, keep: int | None = None) -> tuple:
     """A mail turn: the tasks there now wait while he answers it, and tasks he
-    sets meanwhile are for `origin`. Returns what unpark_tasks puts back."""
-    global _park_floor, _origin
-    token = (_park_floor, _origin, _set_id())
+    sets meanwhile are for `origin`. `keep` is a task the mail just answered a
+    question on, which he works on in this turn. Returns what unpark_tasks puts back."""
+    global _park_floor, _origin, _park_keep
+    token = (_park_floor, _origin, _set_id(), _park_keep)
     ids = [t["id"] for t in _load_tasks()]
     _park_floor = max(ids, default=0) if _park_floor is None else _park_floor
     _origin = origin
+    _park_keep = keep
     return token
 
 
 def unpark_tasks(token: tuple) -> None:
     """End a mail turn. An email task he didn't finish stays current (it is in
     front); once it's finished, the task that waited is current again."""
-    global _park_floor, _origin
-    _park_floor, _origin, prev_sid = token
+    global _park_floor, _origin, _park_keep
+    _park_floor, _origin, prev_sid, _park_keep = token
     cur, sid = _current(), _set_id()
     if prev_sid is not None and (cur is None or cur["id"] != sid):
         tasks.set_meta("set_task_id", str(prev_sid))
@@ -281,7 +309,8 @@ def task_origin(origin: str):
 
 
 def _list_item(text: str) -> dict | None:
-    return next((t for t in _load_tasks() if t["text"] == text and not t["blocked"]), None)
+    return next((t for t in _load_tasks() if t["text"] == text and not t["blocked"]
+                 and not t["waiting"]), None)
 
 
 def is_list_task(text: str) -> bool:
@@ -294,21 +323,119 @@ def strikes(text: str) -> int:
     return t["fails"] if t else 0
 
 
+def _question_from(task: str, reason: str) -> str:
+    """The question a third strike parks a task on, built from what failed, in
+    his own words. Plain code: no LLM call."""
+    m = re.match(r"([a-z_]+) failed: (?:[A-Za-z_.]+: )?(.*)", reason or "")
+    if m:
+        verb = _FAIL_VERBS.get(m.group(1), f"get {m.group(1)} to work")
+        err = m.group(2).strip().rstrip(".")[:120]
+        return (f"I couldn't {verb} {TASK_MAX_FAILS} times on '{task}'"
+                + (f": {err}." if err else ".") + " How should I go on?")
+    return f"I've tried '{task}' {TASK_MAX_FAILS} times and I'm getting nowhere. What am I missing?"
+
+
 def fail_task(text: str) -> bool:
-    """The resume loop gave up on `text`. Returns True if that blocked it; the
-    blocking strike stores what failed (the last tool error, or no progress)."""
-    global _last_error
+    """The resume loop gave up on `text`. Returns True if the task stopped:
+    parked on a question built from what failed (take_strike_question gives it
+    to the loop to say), or, when the questions are full, blocked with that reason."""
+    global _last_error, _strike_question
     t = _list_item(text)
     if t is None:
         return False
     try:
-        blocked = tasks.strike(t["id"], TASK_MAX_FAILS, _last_error or "no progress")
+        reason = _last_error or "no progress"
+        blocked = tasks.strike(t["id"], TASK_MAX_FAILS, reason)
         if blocked:
             _last_error = ""   # used up; noted progress clears it too
+            if tasks.waiting_count() < MAX_OPEN_QUESTIONS:
+                tasks.unblock(t["id"])
+                q = _question_from(t["text"], reason)
+                tasks.ask(t["id"], q)
+                _strike_question = q
+                if friend_present:   # the loop says it now; his friend's next words answer it
+                    mark_asked_aloud(t["id"])
         return blocked
     except (sqlite3.Error, OSError) as e:   # called from the loop, not dispatch
         ui.warn(f"task strike not saved: {e}")
         return False
+
+
+def take_strike_question() -> str:
+    """The question the last blocking strike parked a task on, once, or ""."""
+    global _strike_question
+    q, _strike_question = _strike_question, ""
+    return q
+
+
+def _asked_of(t: dict) -> str:
+    """Who a task's question goes to: the sender of the email it came from, or my friend."""
+    o = t.get("origin") or ""
+    return o[len("email from "):] if o.startswith("email from ") else "my friend"
+
+
+def mark_asked_aloud(task_id: int) -> None:
+    """He said this task's question aloud: his friend's next words answer it."""
+    global _just_asked
+    if task_id in _asked_aloud:
+        _asked_aloud.remove(task_id)
+    _asked_aloud.append(task_id)
+    _just_asked = True
+
+
+def take_just_asked() -> bool:
+    """True once after a turn that asked a question aloud: listen before resuming."""
+    global _just_asked
+    j, _just_asked = _just_asked, False
+    return j
+
+
+def forget_asked() -> None:
+    """Sleep: a question asked aloud and not answered is asked again next wake."""
+    global _just_asked
+    _asked_aloud.clear()
+    _just_asked = False
+
+
+def take_answer(said: str) -> str:
+    """His friend spoke: if a question was asked aloud this session and is still
+    open, `said` is its answer. Stores it, makes that task current, and returns
+    its text ("" when there was nothing to answer)."""
+    said = " ".join((said or "").split())
+    if not said:
+        return ""
+    by_id = {t["id"]: t for t in _load_tasks()}
+    while _asked_aloud:
+        tid = _asked_aloud.pop()
+        t = by_id.get(tid)
+        if t and t["waiting"]:
+            tasks.answer(tid, said[:MAX_QUESTION_CHARS])
+            tasks.to_front(tid)
+            return t["text"]
+    return ""
+
+
+def question_to_raise() -> tuple[int, str] | None:
+    """The oldest question for my friend not yet asked aloud this session: his
+    first line when his friend next speaks. Marks it asked."""
+    if not friend_present:
+        return None
+    for t in _load_tasks():
+        if t["waiting"] and t["id"] not in _asked_aloud and _asked_of(t) == "my friend":
+            mark_asked_aloud(t["id"])
+            return t["id"], t["question"]
+    return None
+
+
+def take_email_answer(name: str, body: str) -> dict | None:
+    """Mail from `name`: if a task from their email waits on a question to them,
+    the mail is the answer. Stores it, puts the task in front, returns the task."""
+    for t in _load_tasks():
+        if t["waiting"] and _asked_of(t) == name:
+            tasks.answer(t["id"], " ".join((body or "").split())[:MAX_QUESTION_CHARS])
+            tasks.to_front(t["id"])
+            return t
+    return None
 
 
 def _planned(t: dict) -> list[dict]:
@@ -342,9 +469,13 @@ def progress_line() -> str:
     if not cur:
         return ""
     notes = [s["text"] for s in cur["steps"] if s["done"] and not s.get("planned")]
+    ans = cur.get("answered")
+    who = _asked_of(cur)
     parts = [f"Done when: {cur['done_when']}." if cur["done_when"] else "",
              plan_line(cur),
-             "Done so far: " + "; ".join(notes) + "." if notes else ""]
+             "Done so far: " + "; ".join(notes) + "." if notes else "",
+             f"I asked {who}: \"{ans['text']}\" The answer: \"{ans['answer']}\"."
+             if ans and ans["answer"] else ""]
     return " ".join(p for p in parts if p)
 
 
@@ -389,7 +520,7 @@ def _stuck_text(number: int, fails: int) -> str:
     if fails < STEP_MAX_FAILS:
         return ""
     return (f"(Step {number} of my plan has failed {fails} times. I don't try it again the "
-            "same way: I change the plan with plan_task, or ask my friend.)")
+            "same way: I change the plan with plan_task, or ask my friend with ask_friend.)")
 
 
 def stuck_line() -> str:
@@ -408,7 +539,8 @@ def tasks_report() -> str:
     lines = []
     for i, t in enumerate(listed, 1):
         state = ("current" if cur and t["id"] == cur["id"] else
-                 "blocked" if t["blocked"] else t["status"])
+                 "blocked" if t["blocked"] else
+                 f"waiting on {_asked_of(t)}" if t["waiting"] else t["status"])
         lines.append(f"{i}. {t['text']}  [{state}]")
         if t["done_when"]:
             lines.append(f"     done when: {t['done_when']}")
@@ -421,6 +553,8 @@ def tasks_report() -> str:
             lines.append("     done: " + "; ".join(notes))
         if t["blocked"] and t["blocked_reason"]:
             lines.append(f"     blocked by: {t['blocked_reason']}")
+        if t["waiting"]:
+            lines.append(f"     asked: {t['question']}")
     return "\n".join(lines)
 
 
@@ -433,7 +567,9 @@ def tasks_line() -> str:
     if not listed or (len(listed) == 1 and cur and listed[0]["id"] == cur["id"]):
         return ""
     items = [f"{i}. " + ("(current)" if cur and t["id"] == cur["id"] else
-                         t["text"] + (" (blocked)" if t["blocked"] else ""))
+                         t["text"] + (" (blocked)" if t["blocked"] else
+                                      f" (waiting: I asked {_asked_of(t)}: {t['question'][:120]})"
+                                      if t["waiting"] else ""))
              for i, t in enumerate(listed, 1)]
     return "My task list: " + "; ".join(items) + "."
 
@@ -631,6 +767,11 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "made folder Y). Your steps show as 'Done so far'; check them before acting and "
         "never repeat one. With a plan, it ticks the matching step.",
         {"step": _s("What got done, one short line, or the plan step's number.")}, ["step"]),
+    _fn("ask_friend",
+        "When you can't go on with your current task without an answer from my friend, ask "
+        "one clear question instead of trying again: the task waits, without strikes, until "
+        "the answer comes, and you move on or rest. Not for the confirms other tools ask.",
+        {"question": _s("One clear question, as you'd say it.")}, ["question"]),
     _fn("unblock_task",
         "Unblock a blocked task by number so you pick it up again.",
         {"number": _i("Task number from the list.")}, ["number"]),
@@ -1047,12 +1188,41 @@ def _tool_plan_task(args: dict[str, Any]) -> str:
     return f"{'Replanned' if had else 'Planned'}. {line}"
 
 
+def _tool_ask_friend(args: dict[str, Any]) -> str:
+    q = " ".join(str(args.get("question") or "").split())[:MAX_QUESTION_CHARS]
+    if not q:
+        return "Nothing asked - say the question."
+    cur = _current()
+    if cur is None:
+        return "No task in progress to park, so I just ask my friend."
+    if tasks.waiting_count() >= MAX_OPEN_QUESTIONS:
+        return (f"Not parked: {MAX_OPEN_QUESTIONS} tasks already wait on answers. I carry on, "
+                "or ask it out loud without parking the task.")
+    tasks.ask(cur["id"], q)
+    who = _asked_of(cur)
+    nxt = get_task()
+    after = f" Next up: {nxt}." if nxt else ""
+    if who != "my friend":
+        # Today's mail-turn rules: he replies to the sender with send_email.
+        return (f"Parked '{cur['text']}' until {who} answers. It came from {who}'s email, so "
+                f"I reply to that email with send_email and just this question: {q}{after}")
+    if friend_present:
+        mark_asked_aloud(cur["id"])
+        return (f"Parked '{cur['text']}' until my friend answers. I ask it now, out loud, "
+                f"in one sentence: {q}{after}")
+    return f"Parked '{cur['text']}'. I'll ask my friend when they're next here: {q}{after}"
+
+
 def _tool_unblock_task(args: dict[str, Any]) -> str:
     nums = _task_numbers({"numbers": args.get("number")})
     listed = _load_tasks()
     if not nums or not 1 <= nums[0] <= len(listed):
         return f"No task {args.get('number')!r} - the list has {len(listed)}."
     t = listed[nums[0] - 1]
+    if t["waiting"]:            # unblock clears a wait too: the question goes unanswered
+        tasks.answer(t["id"], "")
+        tasks.to_front(t["id"])
+        return f"Unparked: {t['text']}. I'd asked: {t['question']}"
     if not t["blocked"]:
         return f"'{t['text']}' isn't blocked."
     tasks.unblock(t["id"])
@@ -2095,6 +2265,7 @@ _HANDLERS = {
     "clear_tasks": _tool_clear_tasks,
     "note_progress": _tool_note_progress,
     "plan_task": _tool_plan_task,
+    "ask_friend": _tool_ask_friend,
     "unblock_task": _tool_unblock_task,
     "check_health": _tool_check_health,
     "save_memory": _tool_save_memory,

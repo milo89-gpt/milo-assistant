@@ -612,6 +612,26 @@ Memory can't help: it's written at sleep and read at startup. The fixes:
   `append_to_doc`, `move_items`, `rename_items`, by their success line), that is the
   look: it closes at once and the result gets ` Checked: <that line>`. Code closes
   (`set_task_text("")`) skip it. The hook is `tools._before_close`.
+- **Ask when stuck** (`ask_friend(question)`, #12): parks the current task on a
+  question, a row in `tasks.questions`. An open question makes the task **waiting**
+  (`_row` reports `status = 'waiting'`; kept out of the `tasks.status` CHECK, which
+  can't take a new value without a table rebuild). A waiting task isn't current, takes
+  no strikes and isn't resumed, so the next task goes on or he sleeps normally. At most
+  `MAX_OPEN_QUESTIONS` (3) wait at once; more are refused. With his friend there
+  (`tools.friend_present`, always on until #7) he asks aloud and the **next thing his
+  friend says is the answer** (`take_answer` in `_friend_turn`, for questions asked
+  aloud this session, `tools._asked_aloud`, cleared at sleep); after asking, the main
+  loop listens once before resuming (`take_just_asked`). A question not answered by
+  sleep is **his first line** when his friend next speaks (`question_to_raise`, said by
+  code before the reply). The answer goes on the task, the task goes in front, and the
+  prompt shows `I asked my friend: "..." The answer: "...".` A task from an email
+  (`origin = email from <name>`) asks that sender with `send_email` instead, and the
+  sender's next mail is the answer (`take_email_answer`, then the mail turn works on
+  that task via `park_tasks(..., keep=id)` and `MAIL_ANSWER_NOTE`). The `TASK_MAX_FAILS`th
+  strike now parks the task on a question built in code from the last tool error
+  (`_question_from`: "I couldn't open the file 3 times on 'X': Budget.xlsx. How should I
+  go on?"), said aloud; only when the questions are full does it block as before.
+  `unblock_task` also clears a wait.
 - **Rounds** (task batching): while a task is set, a turn that runs out of steps
   keeps going instead of stopping, up to `TASK_BATCHES` (10) rounds of
   `MAX_TOOL_CALLS` steps, so 50 steps in one spoken turn. `MAX_TOOL_CALLS` itself was
