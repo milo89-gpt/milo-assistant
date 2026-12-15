@@ -4,6 +4,8 @@ Today's tools:
 - ``recall``: RAG query over hot and cold memory (chroma), top 3; cold hits get
   a score bump. Smoke: ``_smoke_phase4.py``.
 - ``check_time``: returns the current local date/time.
+- ``my_sessions``: dated lines from Milo's session log (see ``sessions.py``),
+  filtered by how many days back and optional words. Read-only.
 - ``check_health``: Milo's read on his own body and services - CPU/RAM strain,
   disk, network, and the live state of chat, STT, TTS, and memory, plus the
   errors that have piled up this session (see ``health.py``). Read-only, so no
@@ -72,6 +74,7 @@ import docs
 import health
 import mail
 import schedule
+import sessions
 import skills
 import tasks
 import ui
@@ -757,6 +760,11 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "you're asked what you remember.",
         {"query": _s("What to look up.")}, ["query"]),
     _fn("check_time", "Current local date and time."),
+    _fn("my_sessions",
+        "What you did each time you were awake, newest first. Your last few are already "
+        "under Earlier: in your prompt; use this to look further back.",
+        {"days": _i("How many days back, 1 = today."),
+         "about": _s("Optional words to look for, e.g. \"Sam\".")}),
     _fn("set_task",
         "Note what you're in the middle of so you keep track across turns. Set it when "
         "starting a multi-step job. When it's done, call this with task \"\" and a result "
@@ -1021,6 +1029,10 @@ def _tool_recall(args: dict[str, Any]) -> str:
             ui.note(f"recall bump failed for {h.get('id')}: {e}")
 
     return "\n".join(lines)
+
+
+def _tool_my_sessions(args: dict[str, Any]) -> str:
+    return sessions.tool_answer(args.get("days") or 1, str(args.get("about") or ""))
 
 
 def _tool_check_time(args: dict[str, Any]) -> str:
@@ -2321,6 +2333,7 @@ def _tool_pbi_mcp(args: dict[str, Any]) -> str:
 _HANDLERS = {
     "recall": _tool_recall,
     "check_time": _tool_check_time,
+    "my_sessions": _tool_my_sessions,
     "sleep": _tool_sleep,
     "set_task": _tool_set_task,
     "add_task": _tool_add_task,
