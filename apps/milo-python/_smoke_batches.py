@@ -17,6 +17,8 @@ import loop
 import tasks
 import tools
 import tempfile
+import history
+history.DB_PATH = Path(tempfile.mkdtemp()) / "history.db"   # sleep keeps session words
 tasks.DB_PATH = Path(tempfile.mkdtemp()) / "tasks.db"   # never the real list
 
 
