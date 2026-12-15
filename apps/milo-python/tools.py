@@ -45,6 +45,7 @@ and routes each emitted call through ``dispatch(name, args)``.
 """
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
@@ -85,11 +86,13 @@ except Exception as _e:  # pragma: no cover - mirrors loop.py's pattern
 
 MAX_TOOL_CALLS = 5
 
-# What Milo is in the middle of, one short line, session-scoped. loop.py reads it
-# into the system prompt each turn and clears it on sleep. The state lives here,
-# not in loop, because loop imports tools (a setter in loop would be a cycle).
+# What Milo is working on lives in one list, in data/tasks.db (tasks.py), and
+# survives sleep and restarts. The current task is the first one in the list that
+# isn't blocked. set_task puts its task in front (or rewords the one it set last),
+# add_task appends. loop.py reads all of it into the system prompt each turn
+# through the wrappers below. The state lives here, not in loop, because loop
+# imports tools (a setter in loop would be a cycle).
 MAX_TASK_CHARS = 160
-_task: str = ""
 _sleep_requested = False
 
 
@@ -107,16 +110,8 @@ def _normalize_task(text: str) -> str:
     return "" if task.strip(" .!()[]\"'").lower() in _CLEAR_WORDS else task
 
 
-def set_task_text(text: str) -> str:
-    """Store (or, when empty or a clear word, clear) the working task. Returns
-    the stored text. Never touches the list: a list task is finished by
-    naming it with clear_tasks."""
-    global _task
-    task = _normalize_task(text)
-    if not task:
-        _set_notes.pop(_task, None)   # finished, so its steps go with it
-    _task = task
-    return _task
+def _line(text: Any) -> str:
+    return " ".join(str(text or "").split())[:MAX_TASK_CHARS]
 
 
 def request_sleep() -> None:
@@ -125,32 +120,25 @@ def request_sleep() -> None:
     _sleep_requested = True
 
 
-def drop_task(forget: bool = False) -> str:
-    """Clear and return the set_task task, leaving the list alone. The mail
-    turn keeps its steps for the restore; sleep forgets them."""
-    global _task
-    prev, _task = _task, ""
-    if forget:
-        _set_notes.clear()
-    return prev
-
-
 # Steps done on a task, shown in the prompt as "Done so far" so a resume or a
 # new round doesn't redo them: the trail is trimmed, these aren't (up to the
-# cap). A list task keeps them in its own entry, saved with the list; a
-# set_task task keeps them here by its text, for the session.
+# cap). They are ticked rows in the task's steps, so they survive sleep too.
 MAX_NOTES = 25
-_set_notes: dict[str, list[str]] = {}
 
-
-# The task list: add_task appends, in order. The first unblocked item is the
-# current task whenever set_task hasn't set one. A task the resume loop gives up
-# on TASK_MAX_FAILS times is blocked by code (he can't block one himself), and
-# stays skipped until he unblocks it. Kept in data/tasks.db (tasks.py) across
-# restarts; a finished one is marked done there, not deleted.
+# A task the resume loop gives up on TASK_MAX_FAILS times is blocked by code
+# (he can't block one himself), with what failed, and stays skipped until he
+# unblocks it. A finished task is marked done in the store, not deleted.
 TASK_MAX_FAILS = 3
 MAX_TASKS = 30
-_list_paused = False      # a mail turn hides the list, so its set_task task stands alone
+
+# Who a new task is for: his friend, by default. A mail turn makes it the
+# sender, a resume turn makes it Milo's own.
+_origin = "friend"
+# While a mail turn runs, the tasks that were there before it wait: the
+# current task comes only from tasks newer than this id. Nothing is dropped.
+_park_floor: int | None = None
+# The last tool failure, for the reason a stuck task is blocked.
+_last_error = ""
 
 
 def _load_tasks() -> list[dict]:
@@ -169,22 +157,97 @@ def _load_tasks() -> list[dict]:
     return listed
 
 
-def pause_list(on: bool) -> None:
-    global _list_paused
-    _list_paused = on
-
-
 def _current() -> dict | None:
-    if _list_paused:
-        return None
-    return next((t for t in _load_tasks() if not t["blocked"]), None)
+    return next((t for t in _load_tasks() if not t["blocked"]
+                 and (_park_floor is None or t["id"] > _park_floor)), None)
 
 
 def get_task() -> str:
-    if _task:
-        return _task
     cur = _current()
     return cur["text"] if cur else ""
+
+
+def _set_id() -> int | None:
+    try:
+        v = tasks.get_meta("set_task_id")
+        return int(v) if v else None
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+
+
+def set_task_text(text: str, done_when: str = "") -> str:
+    """Make `text` the current task, or with an empty text (or a clear word)
+    quietly finish the task set_task made current. Returns the stored text.
+
+    The task set_task made last is reworded in place, steps kept, when it is
+    still current (he often re-sets the same job in new words, and code seeds
+    one from the transcript that his own set_task then replaces). A task
+    already in the list moves to the front. Anything else is a new task in
+    front, so the one it displaces waits in the list instead of being lost.
+    This is the code path: it needs no result. The set_task tool asks for one."""
+    task = _normalize_task(text)
+    cur = _current()
+    sid = _set_id()
+    if not task:
+        if cur and cur["id"] == sid:
+            tasks.finish([cur["id"]])
+            tasks.set_meta("set_task_id", None)
+        return ""
+    done_when = _line(done_when)
+    same = next((t for t in _load_tasks() if t["text"] == task and not t["blocked"]
+                 and (_park_floor is None or t["id"] > _park_floor)), None)
+    if same:                                  # already listed: bring it up, don't copy it
+        tid = same["id"]
+        if not cur or cur["id"] != tid:
+            tasks.to_front(tid)
+    elif cur and cur["id"] == sid:            # his own set task, in new words
+        tid = sid
+        tasks.update(tid, text=task)
+    else:
+        tid = tasks.create(task, origin=_origin, front=True)
+        tasks.set_meta("set_task_id", str(tid))
+    tasks.update(tid, status="working", done_when=done_when or None)
+    return task
+
+
+def drop_task(forget: bool = False) -> str:
+    """Kept for callers of the old two-list code: returns the current task's
+    text and forgets which task set_task made, so the next set_task starts a
+    new one. The task itself stays in the list; nothing is dropped any more."""
+    tasks.set_meta("set_task_id", None)
+    return get_task()
+
+
+def park_tasks(origin: str) -> tuple:
+    """A mail turn: the tasks there now wait while he answers it, and tasks he
+    sets meanwhile are for `origin`. Returns what unpark_tasks puts back."""
+    global _park_floor, _origin
+    token = (_park_floor, _origin, _set_id())
+    ids = [t["id"] for t in _load_tasks()]
+    _park_floor = max(ids, default=0) if _park_floor is None else _park_floor
+    _origin = origin
+    return token
+
+
+def unpark_tasks(token: tuple) -> None:
+    """End a mail turn. An email task he didn't finish stays current (it is in
+    front); once it's finished, the task that waited is current again."""
+    global _park_floor, _origin
+    _park_floor, _origin, prev_sid = token
+    cur, sid = _current(), _set_id()
+    if prev_sid is not None and (cur is None or cur["id"] != sid):
+        tasks.set_meta("set_task_id", str(prev_sid))
+
+
+@contextlib.contextmanager
+def task_origin(origin: str):
+    """Tasks set inside the block are `origin`'s (a resume turn: Milo's own)."""
+    global _origin
+    prev, _origin = _origin, origin
+    try:
+        yield
+    finally:
+        _origin = prev
 
 
 def _list_item(text: str) -> dict | None:
@@ -192,6 +255,7 @@ def _list_item(text: str) -> dict | None:
 
 
 def is_list_task(text: str) -> bool:
+    """Every task is in the one list now, so this is "is it still open"."""
     return _list_item(text) is not None
 
 
@@ -201,28 +265,44 @@ def strikes(text: str) -> int:
 
 
 def fail_task(text: str) -> bool:
-    """The resume loop gave up on `text`. Returns True if that blocked it."""
+    """The resume loop gave up on `text`. Returns True if that blocked it; the
+    blocking strike stores what failed (the last tool error, or no progress)."""
+    global _last_error
     t = _list_item(text)
     if t is None:
-        return False   # a set_task task, not a list one
+        return False
     try:
-        return tasks.strike(t["id"], TASK_MAX_FAILS)
+        blocked = tasks.strike(t["id"], TASK_MAX_FAILS, _last_error or "no progress")
+        if blocked:
+            _last_error = ""   # used up; noted progress clears it too
+        return blocked
     except (sqlite3.Error, OSError) as e:   # called from the loop, not dispatch
         ui.warn(f"task strike not saved: {e}")
         return False
 
 
 def progress_line() -> str:
-    """The current task's finished steps for the system prompt."""
-    notes = (_set_notes.get(_task) if _task else (_current() or {}).get("done")) or []
-    return "Done so far: " + "; ".join(notes) + "." if notes else ""
+    """The current task's done condition and finished steps for the system prompt."""
+    cur = _current()
+    if not cur:
+        return ""
+    parts = [f"Done when: {cur['done_when']}." if cur["done_when"] else "",
+             "Done so far: " + "; ".join(cur["done"]) + "." if cur["done"] else ""]
+    return " ".join(p for p in parts if p)
 
 
 def tasks_line() -> str:
-    """The list for the system prompt, numbered as the tools take them."""
-    items = [f"{i}. {t['text']}" + (" (blocked)" if t["blocked"] else "")
-             for i, t in enumerate(_load_tasks(), 1)]
-    return "My task list: " + "; ".join(items) + "." if items else ""
+    """The list for the system prompt, numbered as the tools take them. The
+    current task shows as "(current)", since "Working on:" names it; a list
+    that is only the current task isn't shown at all."""
+    listed = _load_tasks()
+    cur = _current()
+    if not listed or (len(listed) == 1 and cur and listed[0]["id"] == cur["id"]):
+        return ""
+    items = [f"{i}. " + ("(current)" if cur and t["id"] == cur["id"] else
+                         t["text"] + (" (blocked)" if t["blocked"] else ""))
+             for i, t in enumerate(listed, 1)]
+    return "My task list: " + "; ".join(items) + "."
 
 
 def _task_numbers(args: dict[str, Any]) -> list[int]:
@@ -390,18 +470,22 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     _fn("check_time", "Current local date and time."),
     _fn("set_task",
         "Note what you're in the middle of so you keep track across turns. Set it when "
-        "starting a multi-step job. When it's done, call this with task \"\" to clear it "
-        "- calling it is what clears it; saying so doesn't. A set task lets one turn run "
-        "several rounds of steps.",
-        {"task": _s("One short line, e.g. \"tidying the desktop into folders\".")},
+        "starting a multi-step job. When it's done, call this with task \"\" and a result "
+        "to clear it - calling it is what clears it; saying so doesn't. A set task lets one "
+        "turn run several rounds of steps.",
+        {"task": _s("One short line, e.g. \"tidying the desktop into folders\"."),
+         "done_when": _s("Optional: how you'll know it's done."),
+         "result": _s("When clearing: what came of it, one line.")},
         ["task"]),
     _fn("add_task",
         "Add tasks to the end of your task list, in order. The first one that isn't "
         "blocked is what you're working on; finish it with clear_tasks and its number.",
-        {"tasks": _a("One short line each, in the order to do them.")}, ["tasks"]),
+        {"tasks": _a("One short line each, in the order to do them."),
+         "done_when": _a("Optional, one per task: how you'll know it's done.")}, ["tasks"]),
     _fn("clear_tasks",
         "Remove finished or unwanted tasks from your task list. Say which: give their numbers.",
-        {"numbers": _a("Task numbers from the list.", {"type": "integer"})}, ["numbers"]),
+        {"numbers": _a("Task numbers from the list.", {"type": "integer"}),
+         "result": _s("What came of it, one line (needed to clear).")}, ["numbers"]),
     _fn("note_progress",
         "Record one finished step of your current task, right after it succeeds (sent X, "
         "made folder Y). Your steps show as 'Done so far'; check them before acting and "
@@ -636,21 +720,35 @@ def _remember_task(mem_id: str, content: str, score: float, topic: str, task: st
         ui.warn_once("task-memory", f"task not saved to memory: {type(e).__name__}")
 
 
+def _close(t: dict, result: str, why: str) -> str:
+    """Close one task with the store's rules. Returns "" on success, or the
+    refusal to hand back to the model."""
+    try:
+        tasks.close(t["id"], result, why)
+    except tasks.TaskError as e:
+        return str(e)
+    global _last_error
+    if _set_id() == t["id"]:
+        tasks.set_meta("set_task_id", None)
+    _last_error = ""
+    return ""
+
+
 def _tool_set_task(args: dict[str, Any]) -> str:
     text = str(args.get("task") or "")
-    cur = _current()
-    if cur and not _task:
-        # The list item is the task. A second one on top would shadow it, and an
-        # empty set_task doesn't say which task is done.
-        n = [t["id"] for t in _load_tasks()].index(cur["id"]) + 1
-        return (f"I'm on task {n} from my task list, '{cur['text']}'. set_task doesn't "
-                f"change or clear it - when it's done, call clear_tasks with [{n}].")
-    task = set_task_text(text)
-    if task:
+    if _normalize_task(text):
+        task = set_task_text(text, str(args.get("done_when") or ""))
         # Store the active task as a memory so it persists and is injected
         _remember_task(f"task-active-{int(datetime.now().timestamp())}",
                        f"I am currently working on: {task}", 1.0, "current task", task)
         return f"Noted: {task}"
+    cur = _current()
+    if cur is None:
+        return "Cleared. Nothing in progress."
+    refused = _close(cur, _line(args.get("result")), _line(args.get("why")))
+    if refused:
+        return (f"Not cleared. {refused} Call set_task with task \"\" and result "
+                "\"<one line>\".")
     nxt = get_task()
     return f"Cleared. Next up: {nxt}" if nxt else "Cleared. Nothing in progress."
 
@@ -658,17 +756,17 @@ def _tool_set_task(args: dict[str, Any]) -> str:
 def _tool_add_task(args: dict[str, Any]) -> str:
     raw = args.get("tasks")
     raw = raw if isinstance(raw, list) else [raw]
-    new = [" ".join(str(t or "").split())[:MAX_TASK_CHARS] for t in raw]
-    new = [t for t in new if t][:max(0, MAX_TASKS - len(_load_tasks()))]
-    if not new:
+    whens = args.get("done_when")
+    whens = whens if isinstance(whens, list) else [whens]
+    pairs = [(_line(t), _line(whens[i]) if i < len(whens) else "") for i, t in enumerate(raw)]
+    pairs = [p for p in pairs if p[0]][:max(0, MAX_TASKS - len(_load_tasks()))]
+    if not pairs:
         return "Nothing added - no tasks given, or the list is full."
-    if not _list_paused:
-        drop_task()   # the list replaces a set_task task, or clearing it would leave the list
-    tasks.add(new)
-    for t in new:
+    for t, when in pairs:
+        tasks.create(t, origin=_origin, done_when=when)
         _remember_task(f"task-list-{int(datetime.now().timestamp())}-{uuid.uuid4().hex[:4]}",
                        f"Task added to my list: {t}", 0.7, "task list", t)
-    return f"Added {len(new)}. Working on: {get_task()}"
+    return f"Added {len(pairs)}. Working on: {get_task()}"
 
 
 def _tool_clear_tasks(args: dict[str, Any]) -> str:
@@ -677,25 +775,28 @@ def _tool_clear_tasks(args: dict[str, Any]) -> str:
     before = len(listed)
     if not nums & set(range(1, before + 1)):
         return f"Say which task to clear by its number - the list has {before}."
-    cleared = tasks.finish([t["id"] for i, t in enumerate(listed, 1) if i in nums])
-    return f"Cleared {cleared}. {before - cleared} left."
+    result, why = _line(args.get("result")), _line(args.get("why"))
+    if not result:
+        return ("Nothing cleared. Say what came of it: call clear_tasks again with the "
+                "numbers and a one-line result.")
+    refused = [r for r in (_close(t, result, why) for i, t in enumerate(listed, 1) if i in nums) if r]
+    cleared = len(nums & set(range(1, before + 1))) - len(refused)
+    return " ".join([f"Cleared {cleared}. {before - cleared} left.", *refused])
 
 
 def _tool_note_progress(args: dict[str, Any]) -> str:
-    step = " ".join(str(args.get("step") or "").split())[:MAX_TASK_CHARS]
+    global _last_error
+    step = _line(args.get("step"))
     if not step:
         return "Nothing noted - say what step got done."
-    if _task:
-        notes = _set_notes.setdefault(_task, [])
-        if step not in notes:
-            notes.append(step)
-            del notes[:-MAX_NOTES]
-    else:
-        cur = _current()
-        if cur is None:
-            return "No task in progress, so there's nothing to note it against."
-        notes = tasks.add_done_step(cur["id"], step, MAX_NOTES)
-    return f"Noted. {len(notes)} step{'s' if len(notes) != 1 else ''} done on: {get_task()}"
+    cur = _current()
+    if cur is None:
+        return "No task in progress, so there's nothing to note it against."
+    notes = tasks.add_done_step(cur["id"], step, MAX_NOTES)
+    if cur["status"] == "open":
+        tasks.update(cur["id"], status="working")
+    _last_error = ""   # progress: an older failure isn't why it's stuck
+    return f"Noted. {len(notes)} step{'s' if len(notes) != 1 else ''} done on: {cur['text']}"
 
 
 def _tool_unblock_task(args: dict[str, Any]) -> str:
@@ -707,7 +808,8 @@ def _tool_unblock_task(args: dict[str, Any]) -> str:
     if not t["blocked"]:
         return f"'{t['text']}' isn't blocked."
     tasks.unblock(t["id"])
-    return f"Unblocked: {t['text']}"
+    why = f" It was blocked by: {t['blocked_reason']}." if t["blocked_reason"] else ""
+    return f"Unblocked: {t['text']}.{why}"
 
 
 def _tool_check_health(args: dict[str, Any]) -> str:
@@ -1755,6 +1857,7 @@ FREE_TOOLS = frozenset({"read_skill", "use_tools"})
 def dispatch(name: str, args: Any) -> str:
     """Run a tool by name. Always returns a string, even on failure, so the
     LLM gets something to react to instead of the loop crashing."""
+    global _last_error
     handler = _HANDLERS.get(name)
     if handler is None:
         return f"Unknown tool: {name!r}"
@@ -1763,4 +1866,5 @@ def dispatch(name: str, args: Any) -> str:
         return handler(_coerce_args(args))
     except Exception as e:
         counters.bump(counters.TOOL_ERRORS)
+        _last_error = _line(f"{name} failed: {type(e).__name__}: {e}")
         return f"Tool {name!r} failed: {type(e).__name__}: {e}"

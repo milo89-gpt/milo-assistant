@@ -1522,7 +1522,7 @@ def _reply(transcript: str) -> None:
                 continue
             # No tool calls -> we just streamed the final answer. A turn that ran
             # tools but ended silent still records its trail, so the work isn't lost.
-            if tools_arg is not None and _seeded_task and tools._task == _seeded_task:
+            if tools_arg is not None and _seeded_task and tools.get_task() == _seeded_task:
                 # He finished with words and steps to spare; the task code seeded
                 # for him goes, or the resume path would do the job again. (The
                 # last round's forced text pass keeps it: that job isn't done.)
@@ -1712,7 +1712,8 @@ def _resume_task() -> None:
     _resumes += 1
     ui.note(f"continuing the task ({_resumes} of {MAX_RESUMES})")
     task = tools.get_task()
-    reply(CONTINUE_NUDGE, resume=True)
+    with tools.task_origin("milo"):   # a task he sets here is his own, not his friend's
+        reply(CONTINUE_NUDGE, resume=True)
     # Nothing done (no tool ran, or every call failed) would just repeat.
     _resume_blocked = _turn_interrupted or _turn_calls <= _turn_failed
     # Giving up on the same list task, without Space, is one strike against it,
@@ -1756,8 +1757,7 @@ def _mail_turn(item: dict) -> None:
         ui.status("mail reply skipped - interrupted")
         return
     re_subject = mail.reply_subject(subject)
-    prev = tools.drop_task()   # the task list stays, hidden while he answers the mail
-    tools.pause_list(True)
+    parked = tools.park_tasks(f"email from {name}")   # his friend's tasks wait, kept
     # A send_email to the sender during this turn is a reply in the same thread.
     tools.set_reply_context(msg)
     try:
@@ -1767,9 +1767,7 @@ def _mail_turn(item: dict) -> None:
                                 re_subject=re_subject), patient=True)
     finally:
         tools.set_reply_context(None)
-        tools.pause_list(False)
-        if prev and not tools._task:   # he cleared the email task
-            tools.set_task_text(prev)
+        tools.unpark_tasks(parked)   # unfinished email task stays current; else the friend's is back
         # Mail isn't the friend speaking, so the resume budget starts over; a turn
         # that did nothing, or was cut off with Space, doesn't loop.
         _resumes = 0
@@ -1784,10 +1782,9 @@ def _on_sleep_or_exit() -> None:
     # The note ends with the talk; a fold still running is dropped by the gen bump.
     _history_note, _history_start, _fold_done = [], 0, None
     _history_gen += 1
-    _run_log, _run_facts = [], []   # the job's step log and facts end with the task
-    tools.drop_task(forget=True)  # set_task is session-scoped; the task list is kept
+    _run_log, _run_facts = [], []   # the step log and facts end at sleep; the task's steps stay in tasks.db
     tools.reset_groups()          # tool groups stick for a job, never past sleep
-    _seeded_task = ""
+    _seeded_task = ""   # the task itself stays: it and its steps survive sleep (tasks.db)
     if not _history:
         return
     if not _MEMORY_OK:
