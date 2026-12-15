@@ -22,6 +22,7 @@ import docs
 import loop
 import skills
 import tools
+import _smoke_skill_builder as test_builder
 
 REAL_SKILLS = docs.DOCS_DIR.expanduser() / skills.SKILLS_REL
 
@@ -118,8 +119,13 @@ def test_write_undo() -> None:
     swapped = skills.undo("coin-flip")
     check("undo restores v1", "1. run flip.py" in f.read_text(encoding="utf-8")
           and "random" in (f.parent / "scripts/flip.py").read_text(), swapped)
-    skills.undo("coin-flip")
-    check("second undo redoes", "2. new steps" in f.read_text(encoding="utf-8"))
+    # #4: undo steps back one version at a time (it used to swap, so a second
+    # undo redid). The create had nothing before it, so there's nowhere to go.
+    try:
+        skills.undo("coin-flip")
+        check("second undo: no earlier version left", False)
+    except skills.SkillsError as e:
+        check("second undo: no earlier version left", "no earlier version" in str(e), str(e))
 
     for bad, why in ((("../x", "d", "b"), "traversal"), (("Trash", "d", "b"), "trash"),
                      (("ok", "", "b"), "no description"), (("ok", "d", ""), "no body"),
@@ -438,13 +444,16 @@ def test_tools_and_budget() -> None:
 
 if __name__ == "__main__":
     before = _snapshot(REAL_SKILLS)
-    real = (docs.DOCS_DIR, skills.ALLOWLIST_FILE, skills.AUDIT_LOG, skills.RUNS_DIR)
+    real = (docs.DOCS_DIR, skills.ALLOWLIST_FILE, skills.AUDIT_LOG, skills.RUNS_DIR,
+            skills.STATS_FILE, tools.TASKS_FILE)
     real_data = [p.stat().st_mtime_ns if p.exists() else None for p in real[1:]]
     with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as data:
         docs.DOCS_DIR = Path(d)
         skills.ALLOWLIST_FILE = Path(data) / "script_allowlist.json"
         skills.AUDIT_LOG = Path(data) / "script_audit.log"
         skills.RUNS_DIR = Path(data) / "script_runs"
+        skills.STATS_FILE = Path(data) / "skill_stats.json"
+        tools.TASKS_FILE = Path(data) / "tasks.json"
         try:
             test_parse()
             test_scan_and_prompt()
@@ -458,9 +467,11 @@ if __name__ == "__main__":
             test_jobs()
             test_tools_and_budget()
             test_consent()
+            test_builder.run()
         finally:
-            docs.DOCS_DIR, skills.ALLOWLIST_FILE, skills.AUDIT_LOG, skills.RUNS_DIR = real
+            (docs.DOCS_DIR, skills.ALLOWLIST_FILE, skills.AUDIT_LOG, skills.RUNS_DIR,
+             skills.STATS_FILE, tools.TASKS_FILE) = real
     check("real desktop Skills folder untouched", _snapshot(REAL_SKILLS) == before)
-    check("real allowlist, audit log and run logs untouched",
+    check("real allowlist, audit log, run logs, skill stats and tasks untouched",
           [p.stat().st_mtime_ns if p.exists() else None for p in real[1:]] == real_data)
     print("\n[smoke] all skills checks passed")
