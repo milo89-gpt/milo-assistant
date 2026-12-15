@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
 from queue import Empty, Queue
@@ -248,7 +248,11 @@ HISTORY_TURN_PAIRS = 10
 # the next turn has no idea what was done. Each assistant entry instead carries a
 # one-line "trail" (a separate key, so memory_writer ignores it) that
 # _recent_history_messages folds into the text the LLM sees.
-TRAIL_RESULT_CHARS = 80
+# A step's result keeps its start and its end (ids tend to sit at the start, the
+# outcome at the end), not just its first characters.
+TRAIL_RESULT_HEAD = 60
+TRAIL_RESULT_TAIL = 60
+TRAIL_RESULT_CHARS = TRAIL_RESULT_HEAD + 1 + TRAIL_RESULT_TAIL  # longer than this is cut
 TRAIL_MAX_CHARS = 400
 TASK_SEED_MIN_CALLS = 2   # a turn out of steps this busy, with no task set, gets one seeded
 _seeded_task = ""         # the task code seeded, cleared when he finishes with text
@@ -258,7 +262,23 @@ FREE_SKILL_READS = 2     # read_skill-only iterations per turn that don't spend 
 # Rounds: while a task is set, a turn that runs out of steps keeps going in a fresh
 # round instead of stopping, with a one-line spoken check-in between rounds.
 TASK_BATCHES = 10         # rounds of MAX_TOOL_CALLS steps one turn may run while a task is set
-TASK_LOG_MAX_CHARS = 2000 # trail carried into the next round (newest kept)
+TASK_LOG_MAX_CHARS = 2000 # whole note carried into the next round: facts + newest steps
+# Long jobs: past TASK_LOG_MAX_CHARS the oldest half of the step log is folded into
+# a short list of facts (compress_old) at a round or resume boundary, so an id
+# found in round 1 is still there in round 6. Facts last until his friend speaks
+# a new request or Milo sleeps. A failed summary falls back to the tail cut.
+TASK_FACTS_MAX_CHARS = 600     # all facts together; oldest dropped past this
+TASK_FACT_MAX_CHARS = 160      # one fact
+TASK_FACTS_PER_SUMMARY = 6     # facts one summary request may add
+TASK_FACTS_MAX_TOKENS = 512    # the summary's output cap (reasoning counts against it)
+TASK_FACTS_TIMEOUT_S = 20      # the summary is skipped, not waited on, past this
+TASK_FACTS_PROMPT = (
+    "I'm partway through a job: {task}\n"
+    "These are my oldest steps, as tool(arguments) -> result:\n{steps}\n\n"
+    "From these steps, list up to {n} facts I will need later: exact ids, names, paths, "
+    "numbers, choices. Write each as my own short note, in first person "
+    "(e.g. \"The customer's id is 4412\"). Only facts the steps show. "
+    'JSON: {{"facts": [...]}}')
 BATCH_CHECKIN_NUDGE = (
     "(You've used this round's steps. In one short sentence, tell my friend where the "
     "task stands. You'll carry on right after, so don't ask whether to keep going.)")
@@ -281,6 +301,7 @@ CONTINUE_NUDGE = (
 # gets nothing done, stops resuming; then silence means the normal sleep timer.
 MAX_RESUMES = 5
 _run_log: list[str] = []       # every step since his friend last spoke, for continuations
+_run_facts: list[str] = []     # older steps of _run_log, folded into facts (compress_old)
 _resumes = 0                   # resume turns since his friend last spoke
 _resume_blocked = False        # Space, or a resume turn with no progress
 _resuming = False              # inside a resume turn: fold into the last reply
@@ -708,7 +729,7 @@ def _recent_history_messages() -> list[dict]:
 def _trail_item(name: str, args: str, result: str, failed: bool) -> str:
     res = " ".join((result or "").split())
     if len(res) > TRAIL_RESULT_CHARS:
-        res = res[:TRAIL_RESULT_CHARS - 1] + "…"
+        res = res[:TRAIL_RESULT_HEAD] + "…" + res[-TRAIL_RESULT_TAIL:]
     return f"{name}({_fmt_args(args)}) -> {'FAILED: ' if failed else ''}{res}"
 
 
@@ -1133,22 +1154,96 @@ def _next_batch(batch: int, task: str, calls: int, failed: int) -> bool:
     return bool(task) and batch < TASK_BATCHES and calls > failed
 
 
-def _log_text(steps: list[str]) -> str:
+def compress_old(items: list[str], budget: int, facts: list[str],
+                 summarize: Callable[[list[str]], list[str]], *,
+                 facts_max: int = TASK_FACTS_MAX_CHARS, sep: str = "; ") -> tuple[list[str], int]:
+    """Compress the old part, keep the new part.
+
+    When `facts` and `items`, each joined with `sep`, come to more than `budget`
+    characters, the oldest half of `items` goes to `summarize(old_items)`, which
+    returns short fact strings. Those join `facts`: whitespace squashed, each cut
+    to TASK_FACT_MAX_CHARS, deduped by lowercase (an old fact keeps its place),
+    and the oldest dropped while they pass `facts_max`.
+
+    Returns `(new_facts, n)`: the first `n` items were folded in. The caller drops
+    `items[:n]`, or moves its own start index past them, and keeps the rest word
+    for word. Changes neither list.
+
+    Never raises: if everything fits, or `summarize` fails, it returns
+    `(facts, 0)` and the caller falls back to its own tail cut, so a summary is
+    never the reason a job dies. Used for the task step log (`_fold_steps`);
+    built to be reused for the rolling conversation history.
+    """
+    n = len(items) // 2
+    if n == 0 or len(sep.join(facts)) + len(sep.join(items)) <= budget:
+        return list(facts), 0
+    try:
+        new = summarize(items[:n])
+    except Exception as e:
+        ui.note(f"couldn't summarize the older part ({type(e).__name__}: {e}) - keeping the newest")
+        return list(facts), 0
+    merged: list[str] = []
+    seen: set[str] = set()
+    for f in [*facts, *(new if isinstance(new, list) else [])]:
+        if not isinstance(f, str):
+            continue
+        f = " ".join(f.split())
+        if len(f) > TASK_FACT_MAX_CHARS:
+            f = f[:TASK_FACT_MAX_CHARS - 1] + "…"
+        if f and f.lower() not in seen:
+            seen.add(f.lower())
+            merged.append(f)
+    while merged and len(sep.join(merged)) > facts_max:
+        merged.pop(0)
+    return merged, n
+
+
+def _summarize_steps(steps: list[str]) -> list[str]:
+    """compress_old's summary for the step log: one small JSON request, no system
+    prompt and no tool schemas (a few hundred tokens against Groq's per-minute
+    limit). Raises on any failure; compress_old falls back."""
+    prompt = TASK_FACTS_PROMPT.format(task=tools.get_task() or "(none set)",
+                                      steps="\n".join(steps), n=TASK_FACTS_PER_SUMMARY)
+    obj = chat_once_json([{"role": "user", "content": prompt}],
+                         max_tokens=TASK_FACTS_MAX_TOKENS, timeout=TASK_FACTS_TIMEOUT_S)
+    facts = obj.get("facts") if isinstance(obj, dict) else None
+    if not isinstance(facts, list):
+        raise ValueError("no facts list in the reply")
+    return facts[:TASK_FACTS_PER_SUMMARY]
+
+
+def _fold_steps(steps: list[str]) -> None:
+    """At a round or resume boundary only: once the carried note would pass
+    TASK_LOG_MAX_CHARS, fold the oldest steps into _run_facts and drop them
+    from `steps` (the run's _run_log)."""
+    global _run_facts
+    room = TASK_LOG_MAX_CHARS - len(_log_text([], ["x"]))   # the note's own labels
+    _run_facts, n = compress_old(steps, room, _run_facts, _summarize_steps)
+    del steps[:n]
+
+
+def _log_text(steps: list[str], facts: list[str] = ()) -> str:
+    """The note carried into the next round or resume turn, at most
+    TASK_LOG_MAX_CHARS: the facts from older steps, then the recent steps word
+    for word, tail-cut (newest kept) if they still don't fit."""
+    head = (f"What I know so far: {'; '.join(facts)}. " if facts else "") + "What I did so far: "
+    room = TASK_LOG_MAX_CHARS - len(head)
     log = "; ".join(steps)
-    if len(log) > TASK_LOG_MAX_CHARS:
-        log = "…" + log[-(TASK_LOG_MAX_CHARS - 1):]  # newest steps matter most
-    return log
+    if len(log) > room:
+        log = "…" + log[-(room - 1):]  # newest steps matter most
+    return head + log
 
 
 def _batch_messages(said: list[str], steps: list[str]) -> list[dict]:
     """A fresh, small message list for the next round. The full list from the last
     round would resend every tool result, which is what blows the token limits."""
     note = " ".join(s for s in said if s)
+    _fold_steps(steps)
     return [
         {"role": "system", "content": _system_message()},
         *_recent_history_messages(),  # ends with this turn's transcript
         {"role": "assistant",
-         "content": f"{note}\n(What I did so far: {_log_text(steps)})".strip()},
+         "content": f"{note}\n({_log_text(steps, _run_facts)})".strip()},
         {"role": "user", "content": CONTINUE_NUDGE},
     ]
 
@@ -1159,8 +1254,9 @@ def _continue_messages() -> list[dict]:
     so to the model it's the next round of one job."""
     msgs = [{"role": "system", "content": _system_message()}, *_recent_history_messages()]
     if len(msgs) > 1 and msgs[-1]["role"] == "assistant" and _run_log:
+        _fold_steps(_run_log)
         msgs[-1] = {"role": "assistant", "content":
-                    f"{_history[-1]['content']}\n(What I did so far: {_log_text(_run_log)})".strip()}
+                    f"{_history[-1]['content']}\n({_log_text(_run_log, _run_facts)})".strip()}
     msgs.append({"role": "user", "content": CONTINUE_NUDGE})
     return msgs
 
@@ -1178,7 +1274,7 @@ def _reply(transcript: str) -> None:
     Tool-call assistant turns and tool results are kept only within this call
     so the Phase 2 summarizer continues to see clean user/assistant pairs.
     """
-    global _turn_calls, _turn_failed, _seeded_task, _run_log
+    global _turn_calls, _turn_failed, _seeded_task, _run_log, _run_facts
     _turn_calls = _turn_failed = 0
     counters.bump(counters.TURNS)
     if _resuming:
@@ -1187,6 +1283,7 @@ def _reply(transcript: str) -> None:
         messages: list[dict] = _continue_messages()
     else:
         _run_log = []   # a new request starts a new run
+        _run_facts = []
         _history.append({"role": "user", "content": transcript})
         messages = [
             {"role": "system", "content": _system_message()},
@@ -1560,8 +1657,9 @@ def _mail_turn(item: dict) -> None:
 
 def _on_sleep_or_exit() -> None:
     """Drain `_history` into a memory summary. Called at sleep + at loop exit."""
-    global _history, _resumes, _resume_blocked, _seeded_task
+    global _history, _resumes, _resume_blocked, _seeded_task, _run_log, _run_facts
     _resumes, _resume_blocked = 0, False
+    _run_log, _run_facts = [], []   # the job's step log and facts end with the task
     tools.drop_task(forget=True)  # set_task is session-scoped; the task list is kept
     _seeded_task = ""
     if not _history:
