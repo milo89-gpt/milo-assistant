@@ -933,6 +933,12 @@ skills plus a label, nothing more: no new code runs inside Milo.
   approvals and stats, audits `REMOVE`.
 - **`/addons`** lists `data/addons.json` (version, author, source, skills,
   installed). `/skills` marks addon skills `[addon: <name>]`.
+- **`/addons pack <skill> [<skill> ...] [as <name>] [version <n>]`** is the
+  other half: `addons.pack` writes `Addons/<name>-<version>.zip` on the desktop
+  with `ADDON.md` and each skill's `SKILL.md` and `scripts/` (never `.history`,
+  `.prev`, stats or approvals), ready for another Milo's install. Author is
+  `MILO_ADDON_AUTHOR` from `.env` (default `Milo`). An existing zip of the same
+  name and version is refused, never overwritten.
 - **Friend only.** Typed commands, not a tool, so Milo can't install an addon
   from an email or a web page.
 

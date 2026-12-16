@@ -2578,6 +2578,7 @@ SLASH_HELP = [
     "  /voice [n|name|reset] - which voice I speak with (3 ElevenLabs, 3 Kitten)",
     "  /skills [stats|show|undo <name>] - my skills, from the Skills folder on the desktop",
     "  /addons [install <zip or folder>|remove <name>] - skills someone shared with me",
+    "  /addons pack <skill> [<skill> ...] [as <name>] [version <n>] - share my skills as a zip",
     "  /memory [words] - my whole system prompt, or search my older memories",
     "  /health - my vitals, printed instead of read aloud",
     "  /tasks - my task list, with each plan and where I am in it",
@@ -2676,13 +2677,18 @@ def _slash_addons(arg: str) -> None:
             ui.event(f"{len(rows)} addons", detail=f"desktop/{skills.SKILLS_REL}")
             for row in rows:
                 ui.result(row)
-            ui.result("/addons install <zip or folder>  /addons remove <name>")
+            ui.result("/addons install <zip or folder>  /addons remove <name>  "
+                      "/addons pack <skill> [as <name>]")
         elif sub == "install" and rest:
             ui.event("addon", detail=addons.install(rest))
         elif sub in ("remove", "uninstall") and rest:
             ui.event("addon", detail=addons.remove(rest))
+        elif sub == "pack" and rest:
+            names, name, version = addons.parse_pack_args(rest)
+            ui.event("addon", detail=addons.pack(names, name, version))
         else:
-            ui.warn("try /addons, /addons install <zip or folder>, or /addons remove <name>")
+            ui.warn("try /addons, /addons install <zip or folder>, /addons remove <name>, "
+                    "or /addons pack <skill> [as <name>]")
     except (addons.AddonError, skills.SkillsError, docs.DocsError, OSError) as e:
         ui.warn(str(e))
 

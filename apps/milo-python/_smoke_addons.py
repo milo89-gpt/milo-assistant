@@ -8,6 +8,7 @@ network, so it runs anywhere.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import zipfile
@@ -169,6 +170,56 @@ def test_remove() -> None:
     check(".removed is not a skill", ".removed" not in [s.name for s in skills.scan()])
 
 
+def test_pack(tmp: Path) -> None:
+    print("== pack ==")
+    skills.write("tea-timer", "Time a cup of tea", "1. start a timer", {"brew.py": "print('steep')\n"},
+                 when=["tea", "brew"])
+    skills.patch("tea-timer", "SKILL.md", "start a timer", "start a 4 minute timer")
+    skills.write("kettle", "Boil the kettle", "1. boil")
+    check("tea-timer has history to leave out", (skills.find("tea-timer").dir / ".history").is_dir())
+    names, name, ver = addons.parse_pack_args("tea-timer kettle as tea-set version 2")
+    check("args parse", (names, name, ver) == (["tea-timer", "kettle"], "tea-set", "2"), (names, name, ver))
+    os.environ["MILO_ADDON_AUTHOR"] = "Kit"
+    try:
+        msg = addons.pack(names, name, ver)
+    finally:
+        os.environ.pop("MILO_ADDON_AUTHOR", None)
+    check("pack says where", "Addons/tea-set-2.zip" in msg and "by Kit" in msg, msg)
+    z = docs.DOCS_DIR / "Addons" / "tea-set-2.zip"
+    with zipfile.ZipFile(z) as zf:
+        got = sorted(zf.namelist())
+        label = zf.read("tea-set/ADDON.md").decode()
+    want = sorted(["tea-set/ADDON.md", "tea-set/tea-timer/SKILL.md",
+                   "tea-set/tea-timer/scripts/brew.py", "tea-set/kettle/SKILL.md"])
+    check("zip holds exactly the label, SKILL.md files and scripts", got == want, got)
+    check("label carries name, version, author", "name: tea-set" in label and 'version: "2"' in label
+          and 'author: "Kit"' in label, label)
+    check("same name and version refused", "already there" in raises(addons.pack, names, name, ver))
+    check("unknown skill refused", "don't have a skill" in raises(addons.pack, ["nope"]))
+    check("default name and version", "Addons/kettle-1.zip" in addons.pack(["kettle"]))
+
+    # Round trip: another Milo's desktop installs it.
+    home = docs.DOCS_DIR
+    with tempfile.TemporaryDirectory() as other, tempfile.TemporaryDirectory() as data:
+        saved = (skills.ALLOWLIST_FILE, skills.AUDIT_LOG, skills.STATS_FILE, addons.REGISTRY)
+        docs.DOCS_DIR = Path(other)
+        skills.ALLOWLIST_FILE = Path(data) / "a.json"
+        skills.AUDIT_LOG = Path(data) / "audit.log"
+        skills.STATS_FILE = Path(data) / "stats.json"
+        addons.REGISTRY = Path(data) / "addons.json"
+        try:
+            msg = addons.install(str(z))
+            check("the packed zip installs on another desktop", "installed tea-set 2 by Kit" in msg, msg)
+            t = skills.find("tea-timer")
+            check("round trip keeps body, when: and script",
+                  "4 minute" in skills.read("tea-timer", count=False) and t.when == ("tea", "brew")
+                  and t.scripts == ("brew.py",), t)
+            check("its script needs an okay there", skills.pending_approval("tea-timer", "brew") is not None)
+        finally:
+            docs.DOCS_DIR = home
+            skills.ALLOWLIST_FILE, skills.AUDIT_LOG, skills.STATS_FILE, addons.REGISTRY = saved
+
+
 TMP = Path()
 
 if __name__ == "__main__":
@@ -190,6 +241,7 @@ if __name__ == "__main__":
             test_refusals(TMP)
             test_folder_and_single_skill(TMP)
             test_remove()
+            test_pack(TMP)
         finally:
             (docs.DOCS_DIR, skills.ALLOWLIST_FILE, skills.AUDIT_LOG, skills.RUNS_DIR,
              skills.STATS_FILE, addons.REGISTRY) = real
