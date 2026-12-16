@@ -20,6 +20,11 @@ an addon's skills are ordinary skills in ``Skills/``.
   (not a delete, so they can be put back by hand) and drops their approvals.
 * ``installed()`` reads ``data/addons.json``: name, version, author, source,
   skills and when each went in.
+* ``pack(skill_names, name=None, version="1")`` is the other half: it writes
+  ``Addons/<name>-<version>.zip`` on the desktop holding ``ADDON.md`` and each
+  skill's ``SKILL.md`` and ``scripts/`` (never ``.history``, ``.prev``, stats or
+  approvals), ready for another Milo's ``install``. The author is
+  ``MILO_ADDON_AUTHOR`` from ``.env``, default ``Milo``.
 
 These are typed commands (``/addons``), not tools: Milo can't install an
 addon himself from an email or a web page.
@@ -44,6 +49,8 @@ import skills
 import ui
 
 ADDON_FILE = "ADDON.md"
+ADDONS_OUT_REL = "Addons"                      # on the desktop: zips made by pack()
+DEFAULT_AUTHOR = "Milo"                        # MILO_ADDON_AUTHOR overrides it
 REMOVED_REL = f"{skills.SKILLS_REL}/.removed"   # skipped by skills.scan (no SKILL.md)
 REGISTRY = skills.DATA_DIR / "addons.json"      # {name: {version, author, source, skills, installed}}
 
@@ -374,3 +381,96 @@ def lines() -> list[str]:
         out.append(f"{name} {e.get('version', '?')} by {e.get('author', 'unknown')}: "
                    f"{', '.join(e.get('skills') or []) or 'no skills'}")
     return out
+
+
+# --------------------------------------------------------------------------
+# Pack: his own skills into a zip someone else can install
+# --------------------------------------------------------------------------
+
+def render_addon(name: str, description: str, version: str, author: str) -> str:
+    """ADDON.md: the label that install() reads."""
+    def _q(v: str) -> str:
+        return '"' + " ".join(v.split()).replace('"', "'") + '"'
+    return (f"---\nname: {name}\ndescription: {_q(description)}\nversion: {_q(version)}\n"
+            f"author: {_q(author)}\n---\n")
+
+
+def _version(raw: Any) -> str:
+    v = "".join(ch for ch in str(raw or "1").strip().lstrip("vV") if ch.isalnum() or ch in ".-")
+    if not v:
+        raise AddonError(f"{raw!r} isn't a version I can put in a file name (try 1 or 1.2)")
+    return v[:20]
+
+
+def pack(skill_names: Any, name: Any = None, version: Any = "1") -> str:
+    """Zip some of his skills as an addon on the desktop. One sentence back."""
+    raw = skill_names.split() if isinstance(skill_names, str) else list(skill_names or [])
+    if not raw:
+        raise AddonError("which skills? /addons pack <skill> [<skill> ...] [as <name>]")
+    try:
+        picked = []
+        for r in raw:
+            s = skills.find(r)
+            if s not in picked:
+                picked.append(s)
+        addon = skills.clean_name(name or picked[0].name)
+    except skills.SkillsError as e:
+        raise AddonError(str(e)) from None
+    ver = _version(version)
+    author = " ".join(os.environ.get("MILO_ADDON_AUTHOR", DEFAULT_AUTHOR).split())[:60] or DEFAULT_AUTHOR
+    desc = (picked[0].description if len(picked) == 1
+            else "Skills: " + ", ".join(s.name for s in picked))
+    try:
+        out = docs.resolve_in_dir(f"{ADDONS_OUT_REL}/{addon}-{ver}.zip")
+    except docs.DocsError as e:
+        raise AddonError(str(e)) from None
+    if out.exists():
+        raise AddonError(f"{docs.rel_path(out)} is already there - pack it as a new version "
+                         f"(/addons pack ... version 2) or move the old one")
+    files: list[tuple[str, bytes]] = [(f"{addon}/{ADDON_FILE}",
+                                       render_addon(addon, desc, ver, author).encode("utf-8"))]
+    for s in picked:
+        if skills._is_link(s.dir):
+            raise AddonError(f"{s.name} is a link to somewhere else, so I'm leaving it out")
+        try:
+            files.append((f"{addon}/{s.name}/{skills.SKILL_FILE}", (s.dir / skills.SKILL_FILE).read_bytes()))
+            for f in s.scripts:
+                sp = s.dir / skills.SCRIPTS_DIR / f
+                if skills._is_link(sp):
+                    raise AddonError(f"{s.name}/{f} is a link, so I'm leaving it out")
+                files.append((f"{addon}/{s.name}/{skills.SCRIPTS_DIR}/{f}", sp.read_bytes()))
+        except OSError as e:
+            raise AddonError(f"I couldn't read {s.name}: {e}") from None
+    if sum(len(b) for _, b in files) > MAX_ADDON_BYTES or len(files) > MAX_ADDON_FILES:
+        raise AddonError("that's more than one addon can hold - pack fewer skills")
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_name(out.name + ".part")
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+            for arc, data in files:
+                zf.writestr(arc, data)
+        os.replace(tmp, out)
+    except OSError as e:
+        raise AddonError(f"I couldn't write the zip: {e}") from None
+    drafts = [s.name for s in picked if s.draft or s.needs_repair]
+    note = f" (heads up: {', '.join(drafts)} didn't pass its last test or run)" if drafts else ""
+    return (f"packed {', '.join(s.name for s in picked)} as {docs.rel_path(out)}, "
+            f"version {ver} by {author}{note}")
+
+
+def parse_pack_args(arg: str) -> tuple[list[str], str | None, str]:
+    """"a b as house version 2" -> (["a", "b"], "house", "2")."""
+    words = arg.split()
+    names: list[str] = []
+    name, ver = None, "1"
+    i = 0
+    while i < len(words):
+        w = words[i].lower()
+        if w == "as" and i + 1 < len(words):
+            name, i = words[i + 1], i + 2
+        elif w in ("version", "v") and i + 1 < len(words):
+            ver, i = words[i + 1], i + 2
+        else:
+            names.append(words[i])
+            i += 1
+    return names, name, ver
