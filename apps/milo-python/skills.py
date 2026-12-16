@@ -114,6 +114,7 @@ ALLOWLIST_FILE = DATA_DIR / "script_allowlist.json"   # {"Skills/x/scripts/y.py"
 AUDIT_LOG = DATA_DIR / "script_audit.log"             # append-only, tab-separated
 RUNS_DIR = DATA_DIR / "script_runs"                   # <job>.log: each run's full output
 STATS_FILE = DATA_DIR / "skill_stats.json"            # {name: {uses, passes, fails, ...}}
+OFF_FILE = DATA_DIR / "skills_off.json"                # ["name", ...]: skipped by scan (modpacks)
 
 # Script suffix -> (name for messages, candidate command prefixes; the first one
 # found on PATH wins). A new runtime is one line here. The script path and its
@@ -282,9 +283,36 @@ def _when_phrases(raw: Any) -> tuple[str, ...]:
 # Scan + prompt
 # --------------------------------------------------------------------------
 
+def switched_off() -> set[str]:
+    """Skill names that are switched off (``OFF_FILE``). Never raises."""
+    try:
+        data = json.loads(OFF_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError) as e:
+        ui.warn_once("skills-off", f"switched-off skill list unreadable, all on: {e}")
+        return set()
+    return {str(n) for n in data} if isinstance(data, list) else set()
+
+
+def set_switched_off(names: Any) -> None:
+    """Replace the switched-off list. An empty list removes the file. Raises
+    OSError if it can't be written. Modpacks write this; nothing here knows
+    what a modpack is."""
+    names = sorted({str(n) for n in (names or [])})
+    if not names:
+        OFF_FILE.unlink(missing_ok=True)
+        return
+    OFF_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = OFF_FILE.with_name(OFF_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(names, indent=1) + "\n", encoding="utf-8")
+    os.replace(tmp, OFF_FILE)
+
+
 def scan() -> list[Skill]:
     """Every usable skill, sorted by name. Never raises: a broken skill is
-    skipped with one warning, and a missing folder is just no skills."""
+    skipped with one warning, and a missing folder is just no skills.
+    A switched-off skill (``switched_off``) is left out."""
     try:
         base = root()
         if not base.is_dir() or _is_link(base):
@@ -295,7 +323,10 @@ def scan() -> list[Skill]:
 
     found: list[Skill] = []
     stats = _load_stats()
+    off = switched_off()
     for d in dirs:
+        if d.name in off:
+            continue
         f = d / SKILL_FILE
         if not f.is_file():
             continue
@@ -391,6 +422,9 @@ def find(name: Any) -> Skill:
         return hits[0]
     if len(hits) > 1:
         raise SkillsError(f"{name!r} could be {', '.join(s.name for s in hits)} - which one?")
+    if key and key in switched_off():
+        raise SkillsError(f"{key} is switched off right now (its addon isn't in the modpack "
+                          "that's on), so I can't use it")
     have = ", ".join(s.name for s in skills) or "none yet"
     raise SkillsError(f"I don't have a skill called {name!r} (I have: {have})")
 
@@ -609,6 +643,8 @@ def write(name: Any, description: Any, body: Any, scripts: Any = None, *,
     draft, with the failure in ``result.test``. ``when`` (example phrases) is
     kept from the old SKILL.md when not given."""
     name, desc, text, planned = _plan_write(name, description, body, scripts)
+    if name in switched_off():
+        raise SkillsError(f"{name} is a switched-off addon skill - I won't write over it")
     spec = _parse_test(test)
     d = _skill_dir(name)
     if spec:

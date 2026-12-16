@@ -2579,6 +2579,7 @@ SLASH_HELP = [
     "  /skills [stats|show|undo <name>] - my skills, from the Skills folder on the desktop",
     "  /addons [install <zip or folder>|remove <name>] - skills someone shared with me",
     "  /addons pack <skill> [<skill> ...] [as <name>] [version <n>] - share my skills as a zip",
+    "  /pack [use <name>|off|save <name>] - modpacks: which set of addons is on",
     "  /memory [words] - my whole system prompt, or search my older memories",
     "  /health - my vitals, printed instead of read aloud",
     "  /tasks - my task list, with each plan and where I am in it",
@@ -2637,6 +2638,10 @@ def _slash_skills(arg: str) -> None:
                 flags.append(f"addon: {origin}")
             ui.result(f"{s.name}  {ui.SEP} {s.description}"
                       + (f"  [{', '.join(flags)}]" if flags else ""))
+        off = skills.switched_off()
+        if off:
+            ui.result(f"{len(off)} addon skills switched off by the {addons.active() or 'last'} "
+                      "modpack (/pack off turns them on)")
         if not found:
             ui.result(f"none yet - make a folder with a SKILL.md in desktop/{skills.SKILLS_REL}, "
                       "or ask me to write one")
@@ -2689,6 +2694,32 @@ def _slash_addons(arg: str) -> None:
         else:
             ui.warn("try /addons, /addons install <zip or folder>, /addons remove <name>, "
                     "or /addons pack <skill> [as <name>]")
+    except (addons.AddonError, skills.SkillsError, docs.DocsError, OSError) as e:
+        ui.warn(str(e))
+
+
+def _slash_pack(arg: str) -> None:
+    """/pack: modpacks. list, use <name>, off, save <name>. Never spoken."""
+    sub, _, rest = arg.partition(" ")
+    sub, rest = sub.lower(), rest.strip()
+    try:
+        if not sub:
+            rows = addons.modpack_lines()
+            on = addons.active()
+            ui.event(f"{len(rows)} modpacks", detail=f"on: {on}" if on else "none on, every addon on")
+            for row in rows:
+                ui.result(row)
+            if not rows:
+                ui.result(f"none yet - /pack save <name>, or write desktop/{addons.MODPACKS_REL}/<name>.md")
+            ui.result("/pack use <name>  /pack off  /pack save <name>")
+        elif sub == "use" and rest:
+            ui.event("modpack", detail=addons.modpack_use(rest))
+        elif sub == "off":
+            ui.event("modpack", detail=addons.modpack_off())
+        elif sub == "save" and rest:
+            ui.event("modpack", detail=addons.modpack_save(rest))
+        else:
+            ui.warn("try /pack, /pack use <name>, /pack off, or /pack save <name>")
     except (addons.AddonError, skills.SkillsError, docs.DocsError, OSError) as e:
         ui.warn(str(e))
 
@@ -2787,6 +2818,8 @@ def _slash_command(text: str) -> str | None:
         _slash_skills(arg)
     elif cmd in ("addons", "addon"):
         _slash_addons(arg)
+    elif cmd in ("pack", "modpack", "modpacks"):
+        _slash_pack(arg)
     elif cmd == "tasks":
         ui.event("tasks")
         ui.block(tools.tasks_report())
