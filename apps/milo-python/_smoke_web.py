@@ -21,6 +21,9 @@ from requests.structures import CaseInsensitiveDict
 import tools
 import web
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(errors="replace")
+
 FAILED: list[str] = []
 
 
@@ -392,9 +395,106 @@ def test_tool() -> None:
     check("web_search says what it searches", "DuckDuckGo" in desc and "Google" not in desc, desc)
 
 
+# --- web_search: GitHub, then DuckDuckGo, then Bing ---------------------------
+
+class _SR:
+    def __init__(self, status=200, text="", data=None):
+        self.status_code, self.text, self._data = status, text, data
+
+    def json(self):
+        return self._data
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"{self.status_code}")
+
+
+_REPO = {"full_name": "wr-max52/openspace-game", "name": "openspace-game",
+         "html_url": "https://github.com/wr-max52/openspace-game",
+         "default_branch": "main", "description": "Sci-fi desert world."}
+_DDG_OK = ('<div class="result"><a class="result__a" href="https://example.com/a">A</a>'
+           '<div class="result__snippet">snip</div></div>')
+_BING_OK = ('<li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&&p=x&u='
+            'a1aHR0cHM6Ly9leGFtcGxlLm9yZy9i&ntb=1">B</a></h2>'
+            '<div class="b_caption"><p>bing snip</p></div></li>')
+
+
+def _search_with(get_routes, post_resp):
+    seen = []
+
+    def fake_get(url, params=None, **kw):
+        seen.append(url)
+        for key, resp in get_routes.items():
+            if key in url:
+                return resp(params) if callable(resp) else resp
+        return _SR(404)
+
+    def fake_post(url, **kw):
+        seen.append(url)
+        return post_resp
+
+    return fake_get, fake_post, seen
+
+
+def _run_search(query, get_routes, post_resp):
+    fake_get, fake_post, seen = _search_with(get_routes, post_resp)
+    real_get, real_post = tools.requests.get, tools.requests.post
+    tools.requests.get, tools.requests.post = fake_get, fake_post
+    try:
+        tools.reset_groups()
+        return tools.dispatch("web_search", {"query": query}), seen
+    finally:
+        tools.requests.get, tools.requests.post = real_get, real_post
+
+
+def test_search() -> None:
+    blocked = _SR(202, "<html>anomaly-modal</html>")
+    out, seen = _run_search("weather today", {"bing.com": _SR(200, _BING_OK)}, blocked)
+    check("a DuckDuckGo bot check falls back to Bing", "https://example.org/b" in out, out)
+    check("a failed or successful search turns read_page on", "web" in tools.active_groups())
+
+    out, _ = _run_search("weather today", {"bing.com": _SR(200, "<p>unusual traffic</p>")}, blocked)
+    check("both engines blocked says blocked, not 'doesn't exist'",
+          "blocked" in out and "read_page" in out, out)
+    check("a blocked search still turns read_page on", "web" in tools.active_groups())
+
+    out, seen = _run_search("weather today", {}, _SR(200, _DDG_OK))
+    check("DuckDuckGo results still come through", "https://example.com/a" in out, out)
+    check("a working DuckDuckGo doesn't touch Bing", not any("bing" in u for u in seen), seen)
+
+    routes = {"/repos/wr-max52/openspace-game": _SR(200, data=_REPO)}
+    out, seen = _run_search("WR-MAX 5.2/openspace-game", routes, blocked)
+    check("a spoken owner is squeezed: 'WR-MAX 5.2' finds wr-max52",
+          out.startswith("1. wr-max52/openspace-game") and "raw.githubusercontent.com" in out, out)
+
+    routes = {"/users/52/repos": _SR(200, data=[{**_REPO, "full_name": "52/forge",
+                                                   "name": "forge"}]),
+              "/repos/wr-max52/openspace-game": _SR(200, data=_REPO)}
+    out, _ = _run_search("WR-MAX 5.2/openspace-game", routes, blocked)
+    check("an exact repo under any owner guess beats another owner's list",
+          out.startswith("1. wr-max52/openspace-game"), out)
+
+    routes = {"/users/wr-max52/repos": _SR(200, data=[
+        _REPO, {**_REPO, "full_name": "wr-max52/rug-pull", "name": "rug-pull"}])}
+    out, _ = _run_search("WR-max52/openspace1word-game GitHub readme", routes, blocked)
+    check("a misheard repo name finds the close one",
+          out.startswith("1. wr-max52/openspace-game") and "rug-pull" not in out, out)
+
+    out, _ = _run_search("github.com/wr-max52/openspace-game",
+                         {"/repos/wr-max52/openspace-game": _SR(200, data=_REPO)}, blocked)
+    check("a github.com link resolves to the repo", out.startswith("1. wr-max52/openspace-game"), out)
+
+    def gh_down(params):
+        raise requests.ConnectionError("down")
+    out, _ = _run_search("wr-max52/openspace-game", {"api.github.com": gh_down,
+                                                      "bing.com": _SR(200, _BING_OK)}, blocked)
+    check("GitHub down falls through to the web engines", "https://example.org/b" in out, out)
+
+
 def main() -> int:
     for test in (test_html_page, test_too_big, test_local_refused, test_redirects,
-                 test_kinds, test_cleaning, test_timeout, test_rebinding, test_tool):
+                 test_kinds, test_cleaning, test_timeout, test_rebinding, test_tool,
+                 test_search):
         test()
     print()
     if FAILED:
