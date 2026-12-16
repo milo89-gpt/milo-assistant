@@ -347,7 +347,8 @@ def _check_home_network() -> None:
         assert kw["timeout"] == (llm.CONNECT_TIMEOUT_S, 5), \
             "a home box gets the short connect timeout, so one that's off fails fast"
         llm._post_to("http://127.0.0.1:8080/v1", {"model": "m"}, stream=False, timeout=5)
-        assert seen[-1][1]["timeout"] == 5, "loopback keeps its plain timeout"
+        assert seen[-1][1]["timeout"] == (llm.CONNECT_TIMEOUT_S, llm.LOCAL_READ_TIMEOUT_S), \
+            "loopback gets room for a CPU prefill (no headers until it's done)"
         print("[smoke] home network: no reasoning_format, no key, short connect timeout")
     finally:
         socket.getaddrinfo = real_gai
