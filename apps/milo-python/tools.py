@@ -961,7 +961,8 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     _fn("send_email",
         "Send an email from your inbox. Say who it's going to and the gist "
         "first, then call with confirmed=true - email can't be unsent.",
-        {"to": _s("Recipient address."), "subject": _s("Short subject."),
+        {"to": _s("Recipient address, from find_contact or as given. Never made up."),
+         "subject": _s("Short subject."),
          "body": _s("Message body."),
          "attachments": _a("Optional file paths from your documents folder, as check_files shows them."),
          "confirmed": _b("True once you've said what you're sending.")},
@@ -2865,9 +2866,11 @@ _HANDLERS = {
     "pbi_mcp": _tool_pbi_mcp,
 }
 
-# read_skill and use_tools don't spend a step of MAX_TOOL_CALLS; loop._reply
-# bounds them separately with FREE_SKILL_READS.
-FREE_TOOLS = frozenset({"read_skill", "use_tools"})
+# These don't spend a step of MAX_TOOL_CALLS when a step calls nothing else;
+# loop._reply bounds them separately with FREE_SKILL_READS. The task bookkeeping
+# is here because a 4-step job plus set_task is 5 steps: the last step did the
+# work, he had none left to clear the task, and the next round redid the job.
+FREE_TOOLS = frozenset({"read_skill", "use_tools", "set_task", "plan_task", "note_progress"})
 
 
 def dispatch(name: str, args: Any) -> str:
