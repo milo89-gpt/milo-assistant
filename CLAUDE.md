@@ -105,6 +105,7 @@ check lives in `llm.configured()`, called from `main()`.
 | `apps/milo-python/keys.py` | Typed input + the Space interrupt: one `msvcrt` polling thread, a line buffer, and the `submitted` / `interrupt` / `speaking` signals. Stdlib + `ui` only. See [Typed input](#typed-input). |
 | `apps/milo-python/ui.py` | Everything Milo prints. Glyph vocabulary, color, wrapping, the verbosity gate, and the output lock. Stdlib-only and imports nothing from the project, same rule as `counters.py`. See [Terminal output](#terminal-output). |
 | `apps/milo-python/skills.py` | Milo's skills: `Skills/<name>/SKILL.md` (+ `scripts/*.py`) on the desktop. `scan` / `prompt_block` / `read` / `write` / `patch` / `undo` / `run_script`, plus test-before-save, `.history` and `data/skill_stats.json`. Imports only `docs`, `ui`, `counters`. See [Skills](#skills). |
+| `apps/milo-python/addons.py` | Addons: skills someone else made, installed and taken off in one go (`/addons`). `install` / `remove` / `installed`, `data/addons.json`. Imports only `skills`, `docs`, `ui`. See [Addons](#addons). |
 | `apps/milo-python/web.py` | The safe fetch under `read_page`: `fetch_page(url)` returns a page's cleaned text or raises `Refused` with one plain sentence. Public web only (every resolved address checked, every redirect re-checked, the live socket checked too), 10 s, 2 MB, HTML and plain text. Stdlib + `requests`, imports nothing from the project. See [Web search](#web-search). |
 | `apps/milo-python/docs.py` | Milo's documents folder (desktop by default): `write_doc` / `list_files` / `read_doc` / `append_doc` / `make_folder` / `move_item` / `remove_folder`, plus the `resolve_in_dir` containment check. No overwrite, and nothing holding content is removed (only empty folders). |
 | `apps/milo-python/mail.py` | Gmail API wrapper: `send` (optionally as a threaded reply) / `fetch_recent` / `search`, auto-refreshing OAuth creds. |
@@ -906,6 +907,34 @@ refused / no okay / okay bound to the bytes / timeout, the fix-try cap,
 bytes, the history limit and `.prev` migration, stats and `(needs repair)`,
 `when:` ordering, the learn offer, and `_confirm_test` through the tools. The
 spoken/typed prompt itself is by-hand only.
+
+## Addons
+
+Idea credit: u/fireburgerfries on Reddit. `apps/milo-python/addons.py` lets his
+friend give Milo skills someone else made, and take them off again. An addon is
+skills plus a label, nothing more: no new code runs inside Milo.
+
+- **Shape.** A folder or `.zip` holding one or more skill folders
+  (`<name>/SKILL.md` + `scripts/`) and an optional `ADDON.md` (frontmatter
+  `name`, `description`, `version`, `author`). A lone skill folder (`SKILL.md`
+  at the top) is a one-skill addon named after it. A zip that wraps everything
+  in one folder is unwrapped.
+- **`/addons install <path>`** (absolute, or relative to the desktop). Unpacks
+  into a scratch folder, checks every skill with `skills._plan_write` (the
+  `write_skill` rules) before writing any, refuses a skill name that's taken
+  (never overwrites), then writes each through `skills.write`, so each gets
+  `.history`, an audit line (`CREATE` per script, `INSTALL` per skill) and **no
+  script approval**: the first run of an installed script asks like any other.
+  Files that aren't `SKILL.md` or a script are skipped and named. Zips are
+  refused for paths that climb out, absolute or drive paths, links, more than
+  `MAX_ADDON_FILES` (200) files or `MAX_ADDON_BYTES` (2 MB) unpacked.
+- **`/addons remove <name>`** moves its skills to `Skills/.removed/<name>-<time>/`
+  (not a delete; `scan` skips it because it has no `SKILL.md`), drops their
+  approvals and stats, audits `REMOVE`.
+- **`/addons`** lists `data/addons.json` (version, author, source, skills,
+  installed). `/skills` marks addon skills `[addon: <name>]`.
+- **Friend only.** Typed commands, not a tool, so Milo can't install an addon
+  from an email or a web page.
 
 ## Documents
 
@@ -2181,6 +2210,8 @@ intentionally a separate file.
   offline and redirects `DOCS_DIR` to a temp dir, so it's safe to run anytime.
 - After touching `skills.py`, the skill tools, or `_spends_budget`, run
   `_smoke_skills.py` — offline, temp-dir redirected, safe anytime.
+- After touching `addons.py` or `skills.py`, run `_smoke_addons.py` — offline,
+  temp-dir redirected, stdlib only (no venv needed), safe anytime.
 - After touching `_reply`, `_next_batch`, `_batch_messages`, or the resume path
   (`_can_resume` / `_resume_task` / `_friend_turn`), run `_smoke_batches.py` — offline (LLM, TTS, and dispatch faked), safe anytime.
 - After touching `tasks.py` or the task tools, run `_smoke_tasks.py` and

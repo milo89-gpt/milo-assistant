@@ -31,6 +31,7 @@ import requests  # noqa: E402
 import soundfile as sf  # noqa: E402
 
 import counters  # noqa: E402
+import addons
 import docs
 import health
 import history
@@ -2576,6 +2577,7 @@ SLASH_HELP = [
     "  /model [n|name|list|reset] - which model I think with",
     "  /voice [n|name|reset] - which voice I speak with (3 ElevenLabs, 3 Kitten)",
     "  /skills [stats|show|undo <name>] - my skills, from the Skills folder on the desktop",
+    "  /addons [install <zip or folder>|remove <name>] - skills someone shared with me",
     "  /memory [words] - my whole system prompt, or search my older memories",
     "  /health - my vitals, printed instead of read aloud",
     "  /tasks - my task list, with each plan and where I am in it",
@@ -2629,6 +2631,9 @@ def _slash_skills(arg: str) -> None:
         for s in found:
             flags = [f for f, on in (("script", s.scripts), ("prev", s.has_prev),
                                      ("draft", s.draft), ("needs repair", s.needs_repair)) if on]
+            origin = addons.addon_of(s.name)
+            if origin:
+                flags.append(f"addon: {origin}")
             ui.result(f"{s.name}  {ui.SEP} {s.description}"
                       + (f"  [{', '.join(flags)}]" if flags else ""))
         if not found:
@@ -2657,6 +2662,28 @@ def _slash_skills(arg: str) -> None:
         else:
             ui.warn("try /skills, /skills stats, /skills show <name>, or /skills undo <name>")
     except (skills.SkillsError, docs.DocsError) as e:
+        ui.warn(str(e))
+
+
+def _slash_addons(arg: str) -> None:
+    """/addons: list, install <zip or folder>, remove <name>. Friend only:
+    there is no tool for this, so Milo can't install one himself. Never spoken."""
+    sub, _, rest = arg.partition(" ")
+    sub, rest = sub.lower(), rest.strip()
+    try:
+        if not sub:
+            rows = addons.lines()
+            ui.event(f"{len(rows)} addons", detail=f"desktop/{skills.SKILLS_REL}")
+            for row in rows:
+                ui.result(row)
+            ui.result("/addons install <zip or folder>  /addons remove <name>")
+        elif sub == "install" and rest:
+            ui.event("addon", detail=addons.install(rest))
+        elif sub in ("remove", "uninstall") and rest:
+            ui.event("addon", detail=addons.remove(rest))
+        else:
+            ui.warn("try /addons, /addons install <zip or folder>, or /addons remove <name>")
+    except (addons.AddonError, skills.SkillsError, docs.DocsError, OSError) as e:
         ui.warn(str(e))
 
 
@@ -2752,6 +2779,8 @@ def _slash_command(text: str) -> str | None:
         _slash_memory(arg)
     elif cmd in ("skills", "skill"):
         _slash_skills(arg)
+    elif cmd in ("addons", "addon"):
+        _slash_addons(arg)
     elif cmd == "tasks":
         ui.event("tasks")
         ui.block(tools.tasks_report())
