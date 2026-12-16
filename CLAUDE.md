@@ -1999,6 +1999,15 @@ A search where an engine was blocked or unreachable says so (`BLOCKED_SEARCH`:
 public repo didn't exist. Any search, failed or not, turns on the `web` group so
 `read_page` is there for a guessed link. Smoke: `_smoke_web.py` `test_search`.
 
+**`read_page` has to be offered before he can use it.** It's in the `web` tool
+group (#9), which `tools.pick_groups` opens from what was said. A link given
+without `http` used to match nothing, so Milo searched for a URL he'd been
+handed. Now a bare domain (`_DOMAIN_RE`: `github.com/owner/repo`,
+`news.example.org`, but not `notes.md`) or a word like `github`, `repo`, or
+`download` opens it, and `read_page` adds `https://` to a bare domain-shaped
+link (`_with_scheme`) before `web.check_url` checks it as usual. Smoke:
+`_smoke_web.py` `test_links_open_web`.
+
 The `web-search-main/` directory contains an
 **unrelated** MCP server (TypeScript, Google-targeted, `div.g` selectors) that
 was the original inspiration — currently **not wired into Milo**. Future wire-in

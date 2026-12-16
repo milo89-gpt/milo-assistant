@@ -491,10 +491,30 @@ def test_search() -> None:
     check("GitHub down falls through to the web engines", "https://example.org/b" in out, out)
 
 
+def test_links_open_web() -> None:
+    pg = tools.pick_groups
+    check("a bare github.com link opens the web group",
+          "web" in pg("github.com/wr-max52/openspace-game"), pg("github.com/wr-max52/openspace-game"))
+    check("'GitHub repository' opens the web group", "web" in pg("find the GitHub repository"))
+    check("a bare domain opens the web group", "web" in pg("check news.example.org for me"))
+    check("a file name isn't a domain", "web" not in pg("open notes.md and script.py"),
+          pg("open notes.md and script.py"))
+    check("small talk opens nothing", pg("what time is it") == set(), pg("what time is it"))
+    ws = tools._with_scheme
+    check("a link without a scheme gets https", ws("github.com/x/y") == "https://github.com/x/y")
+    check("a link with a scheme is left alone", ws("http://example.com") == "http://example.com")
+    check("a file name isn't turned into a link", ws("readme.md") == "readme.md")
+    check("a local address isn't turned into a link", ws("127.0.0.1:8080") == "127.0.0.1:8080")
+    FakeSession.routes = {"https://example.com/": FakeResp(
+        200, {"Content-Type": "text/html"}, b"<title>T</title><p>hello there</p>")}
+    out = tools.dispatch("read_page", {"url": "example.com/"})
+    check("read_page opens a link given without https", "hello there" in out, out)
+
+
 def main() -> int:
     for test in (test_html_page, test_too_big, test_local_refused, test_redirects,
                  test_kinds, test_cleaning, test_timeout, test_rebinding, test_tool,
-                 test_search):
+                 test_search, test_links_open_web):
         test()
     print()
     if FAILED:
