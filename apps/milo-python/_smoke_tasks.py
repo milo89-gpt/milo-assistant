@@ -348,6 +348,36 @@ t = tasks.listed()[0]
 check("old steps read as notes", t["steps"] == [{"n": 1, "text": "did a thing", "done": 1, "planned": 0, "fails": 0}],
       t["steps"])
 
+print("== the set_task memory is one row, gone when the task clears ==")
+redirect()
+rows: dict = {}
+
+
+class _FakeMemory:   # never the real data/memory.db
+    @staticmethod
+    def store_hot(mem_id, content, score, metadata=None, embedding=None):
+        rows[mem_id] = content
+
+    @staticmethod
+    def delete_hot(mem_id):
+        rows.pop(mem_id, None)
+
+
+real_memory, real_ok = getattr(tools, "memory", None), tools._MEMORY_OK
+tools.memory, tools._MEMORY_OK = _FakeMemory, True
+try:
+    tools.dispatch("set_task", {"task": "first job"})
+    tools.dispatch("set_task", {"task": "second job"})
+    check("a new task replaces the old row, not beside it",
+          list(rows) == [tools.TASK_MEMORY_ID] and "second job" in rows[tools.TASK_MEMORY_ID], rows)
+    out = tools.dispatch("set_task", {"task": "", "result": "done"})
+    check("clearing the task deletes its row", rows == {}, (out, rows))
+    tools.dispatch("add_task", {"tasks": ["a", "b"]})
+    check("add_task writes no memory rows (tasks.db is the record)", rows == {}, rows)
+    tools.dispatch("clear_tasks", {"numbers": [1, 2]})
+finally:
+    tools.memory, tools._MEMORY_OK = real_memory, real_ok
+
 print("== the real store ==")
 check("data/tasks.db untouched", (REAL_DB.stat().st_mtime_ns if REAL_DB.exists() else None) == REAL_STAT)
 
