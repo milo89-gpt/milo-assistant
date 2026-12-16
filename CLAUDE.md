@@ -939,6 +939,21 @@ skills plus a label, nothing more: no new code runs inside Milo.
   `.prev`, stats or approvals), ready for another Milo's install. Author is
   `MILO_ADDON_AUTHOR` from `.env` (default `Milo`). An existing zip of the same
   name and version is refused, never overwritten.
+- **Modpacks (`/pack`)** are flavours: `Modpacks/<name>.md` on the desktop
+  (frontmatter `name`, `description`, then one addon per `- ` line, `#` starts
+  a comment). `/pack use <name>` switches every addon skill outside the pack
+  off; his own skills always stay on. `/pack off` turns every addon back on.
+  `/pack save <name>` writes what's installed now as a pack (never
+  overwrites). The pack that's on is `data/modpack`, applied again after every
+  install or remove. `/addons install` on a zip with `MODPACK.md` at the top
+  installs every addon in it (folders or nested zips, all checked before any is
+  written; one already installed under the same name is kept) and saves the
+  pack file.
+- **One generic switch underneath.** `skills.switched_off()` reads
+  `data/skills_off.json`; `scan` leaves those names out, `find` says "switched
+  off", so `read_skill`, `run_script` and `patch_skill` refuse, and `write`
+  won't write over one. Packs write the list through `set_switched_off`;
+  nothing in `skills.py` knows packs exist.
 - **Friend only.** Typed commands, not a tool, so Milo can't install an addon
   from an email or a web page.
 

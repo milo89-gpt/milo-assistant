@@ -224,12 +224,92 @@ def test_pack(tmp: Path) -> None:
             skills.ALLOWLIST_FILE, skills.AUDIT_LOG, skills.STATS_FILE, addons.REGISTRY = saved
 
 
+def _names() -> list[str]:
+    return [s.name for s in skills.scan()]
+
+
+def test_modpacks(tmp: Path) -> None:
+    print("== modpacks ==")
+    check("no pack on to start", addons.active() == "" and skills.switched_off() == set())
+    msg = addons.modpack_save("home")
+    check("save writes what's installed", "Modpacks/home.md" in msg and "house-pack" in msg, msg)
+    check("save never overwrites", "already there" in raises(addons.modpack_save, "home"))
+    check("saved pack reads back", addons.modpacks()["home"]["addons"] == ["house-pack", "seedbox", "solo", "yard"],
+          addons.modpacks())
+
+    (docs.DOCS_DIR / "Modpacks" / "work.md").write_text(
+        '---\nname: work\ndescription: "Work flavour"\n---\n\n- solo\n- ghost  # not installed\n',
+        encoding="utf-8")
+    msg = addons.modpack_use("work")
+    check("use says what's on and what's missing", "work is on: solo" in msg and "not installed: ghost" in msg, msg)
+    names = _names()
+    check("addon skills outside the pack are off", "lights" not in names and "mower" not in names, names)
+    check("pack's addon and his own skills stay on", {"solo", "tea-timer", "kettle"} <= set(names), names)
+    check("off skills gone from the prompt list", "lights" not in skills.prompt_block())
+    check("read_skill says switched off", "switched off" in raises(skills.read, "lights"))
+    check("run_script says switched off", "switched off" in raises(skills.run_script, "lights", "on"))
+    check("write won't write over an off skill", "switched-off" in raises(skills.write, "lights", "x", "y"))
+    check("the choice is on disk", addons.ACTIVE_FILE.read_text().strip() == "work"
+          and "lights" in json.loads(skills.OFF_FILE.read_text()))
+    check("/pack lines mark the one that's on", any(r.startswith("* work") and "ghost" in r
+                                                   for r in addons.modpack_lines()), addons.modpack_lines())
+
+    (tmp / "later").mkdir()
+    two_skill_zip(tmp / "later", addon="porch", a="doorbell", b="porch-light")
+    msg = addons.install(str(tmp / "later" / "porch.zip"))
+    check("install while a pack is on says it's off", "doesn't list porch" in msg, msg)
+    check("...and it is", "doorbell" not in _names())
+    addons.remove("porch")
+    check("remove while a pack is on keeps the list clean", "doorbell" not in skills.switched_off())
+
+    msg = addons.modpack_off()
+    check("off turns every addon on", "every addon is on" in msg and {"lights", "mower"} <= set(_names()))
+    check("off clears the files", not skills.OFF_FILE.exists() and addons.active() == "")
+    check("unknown pack", "no modpack called" in raises(addons.modpack_use, "nope"))
+
+
+def test_modpack_zip(tmp: Path) -> None:
+    print("== modpack zip ==")
+    inner = make_zip(tmp / "tools.zip", {
+        "shed/ADDON.md": '---\nname: shed\nversion: 1\nauthor: Jo\n---\n',
+        "shed/rake/SKILL.md": SKILL.format(n="rake", d="Rake leaves", w="rake"),
+    })
+    z = tmp / "garden.zip"
+    # The inner zip goes in as raw bytes (writestr of a str would re-encode it).
+    with zipfile.ZipFile(z, "w") as zf:
+        zf.writestr("garden/MODPACK.md", '---\nname: garden\ndescription: "Yard work"\n---\n\n- seeds\n- shed\n- solo\n')
+        zf.writestr("garden/seeds/plant/SKILL.md", SKILL.format(n="plant", d="Plant seeds", w="plant"))
+        zf.writestr("garden/seeds/plant/scripts/sow.py", "print('sow')\n")
+        zf.writestr("garden/tools.zip", inner.read_bytes())
+        zf.writestr("garden/solo/SKILL.md", SKILL.format(n="solo", d="One thing", w="solo"))
+    msg = addons.install(str(z))
+    check("modpack zip installs its addons", "installed the garden modpack: seeds, shed" in msg, msg)
+    check("an addon already installed is kept", "already had solo" in msg, msg)
+    check("its skills scan", {"plant", "rake"} <= set(_names()), _names())
+    check("pack file saved", addons.modpacks()["garden"]["addons"] == ["seeds", "shed", "solo"])
+    check("nested zip's label kept", addons.installed()["shed"]["author"] == "Jo")
+    check("same modpack twice refused", "already on the desktop" in raises(addons.install, str(z)))
+    check("use it", "garden is on: seeds, shed, solo" in addons.modpack_use("garden"))
+    check("...house-pack off", "lights" not in _names())
+    addons.modpack_off()
+
+    clash = make_zip(tmp / "clash.zip", {
+        "kit/MODPACK.md": '---\nname: kit\n---\n',
+        "kit/a/one/SKILL.md": SKILL.format(n="one", d="One", w="one"),
+        "kit/b/kettle/SKILL.md": SKILL.format(n="kettle", d="Kettle again", w="kettle"),
+    })
+    msg = raises(addons.install, str(clash))
+    check("a clash anywhere refuses the whole modpack", "kettle" in msg and "never overwrite" in msg, msg)
+    check("...nothing from it written", "one" not in _names() and "a" not in addons.installed()
+          and "kit" not in addons.modpacks())
+
+
 TMP = Path()
 
 if __name__ == "__main__":
     before = _snapshot(REAL_SKILLS)
     real = (docs.DOCS_DIR, skills.ALLOWLIST_FILE, skills.AUDIT_LOG, skills.RUNS_DIR,
-            skills.STATS_FILE, addons.REGISTRY)
+            skills.STATS_FILE, addons.REGISTRY, skills.OFF_FILE, addons.ACTIVE_FILE)
     real_data = [p.stat().st_mtime_ns if p.exists() else None for p in real[1:]]
     with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as data, \
             tempfile.TemporaryDirectory() as src:
@@ -239,6 +319,8 @@ if __name__ == "__main__":
         skills.RUNS_DIR = Path(data) / "script_runs"
         skills.STATS_FILE = Path(data) / "skill_stats.json"
         addons.REGISTRY = Path(data) / "addons.json"
+        skills.OFF_FILE = Path(data) / "skills_off.json"
+        addons.ACTIVE_FILE = Path(data) / "modpack"
         TMP = Path(src)
         try:
             test_install(TMP)
@@ -246,9 +328,11 @@ if __name__ == "__main__":
             test_folder_and_single_skill(TMP)
             test_remove()
             test_pack(TMP)
+            test_modpacks(TMP)
+            test_modpack_zip(TMP)
         finally:
             (docs.DOCS_DIR, skills.ALLOWLIST_FILE, skills.AUDIT_LOG, skills.RUNS_DIR,
-             skills.STATS_FILE, addons.REGISTRY) = real
+             skills.STATS_FILE, addons.REGISTRY, skills.OFF_FILE, addons.ACTIVE_FILE) = real
     check("real desktop Skills folder untouched", _snapshot(REAL_SKILLS) == before)
     check("real allowlist, audit log, run logs, skill stats and addon list untouched",
           [p.stat().st_mtime_ns if p.exists() else None for p in real[1:]] == real_data)

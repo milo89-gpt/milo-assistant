@@ -26,7 +26,16 @@ an addon's skills are ordinary skills in ``Skills/``.
   approvals), ready for another Milo's ``install``. The author is
   ``MILO_ADDON_AUTHOR`` from ``.env``, default ``Milo``.
 
-These are typed commands (``/addons``), not tools: Milo can't install an
+**Modpacks** are flavours: ``Modpacks/<name>.md`` on the desktop, frontmatter
+``name`` and ``description``, then one addon per ``- `` line. ``modpack_use``
+switches every addon skill outside the pack off (``skills.set_switched_off``,
+so ``scan`` leaves them out); his own skills always stay on. ``modpack_off``
+turns every addon back on. ``modpack_save`` writes what's installed now as a
+pack. A zip with ``MODPACK.md`` at the top installs every addon inside it and
+saves the pack file. The pack that's on is kept in ``data/modpack`` and
+applied again after every install or remove.
+
+These are typed commands (``/addons``, ``/pack``), not tools: Milo can't install an
 addon himself from an email or a web page.
 
 Imports only ``skills``, ``docs`` and ``ui``, so its smoke runs on stdlib alone.
@@ -50,9 +59,12 @@ import ui
 
 ADDON_FILE = "ADDON.md"
 ADDONS_OUT_REL = "Addons"                      # on the desktop: zips made by pack()
+MODPACKS_REL = "Modpacks"                      # on the desktop: <name>.md, one per modpack
+MODPACK_FILE = "MODPACK.md"                    # at the top of a modpack zip
 DEFAULT_AUTHOR = "Milo"                        # MILO_ADDON_AUTHOR overrides it
 REMOVED_REL = f"{skills.SKILLS_REL}/.removed"   # skipped by skills.scan (no SKILL.md)
 REGISTRY = skills.DATA_DIR / "addons.json"      # {name: {version, author, source, skills, installed}}
+ACTIVE_FILE = skills.DATA_DIR / "modpack"       # the modpack that's on, one line; none: all on
 
 MAX_ADDON_FILES = 200           # files in one addon, zip or folder
 MAX_ADDON_BYTES = 2_000_000     # unpacked, all files together
@@ -234,9 +246,10 @@ def _plan_skill(d: Path, name_hint: str, plan: Plan) -> None:
     plan.skills.append((name, desc, text, planned, skills._when_phrases(meta.get("when"))))
 
 
-def plan(path: Any) -> tuple[Plan, tempfile.TemporaryDirectory]:
-    """Unpack and check an addon without touching Skills/. The caller keeps
-    the temp dir alive until it's done with the plan."""
+def _unpack(path: Any) -> tuple[Path, tempfile.TemporaryDirectory, Path, str]:
+    """Copy or unzip an addon (or a modpack) into a scratch folder: the source,
+    the temp dir (the caller cleans it up), where it starts, and the name to
+    fall back on."""
     src = _source(path)
     tmp = tempfile.TemporaryDirectory(prefix="milo-addon-")
     try:
@@ -250,75 +263,104 @@ def plan(path: Any) -> tuple[Plan, tempfile.TemporaryDirectory]:
             _copy_folder(src, work)
             fallback = src.name
         root = _root(work)
-        if root != work:
-            fallback = root.name
-        meta, _ = _read_md(root / ADDON_FILE) if (root / ADDON_FILE).is_file() else ({}, "")
-        try:
-            name = skills.clean_name(meta.get("name") or fallback)
-        except skills.SkillsError as e:
-            raise AddonError(f"that addon's name won't do: {e}") from None
-        p = Plan(name=name, version=(meta.get("version") or "1")[:20],
-                 author=" ".join((meta.get("author") or "unknown").split())[:60],
-                 description=" ".join((meta.get("description") or "").split())[:300],
-                 source=str(src))
-        if (root / skills.SKILL_FILE).is_file():
-            _plan_skill(root, fallback if not meta.get("name") else name, p)
-        else:
-            for d in sorted(x for x in root.iterdir() if x.is_dir()):
-                if (d / skills.SKILL_FILE).is_file():
-                    _plan_skill(d, d.name, p)
-                elif not d.name.startswith("."):
-                    p.skipped.append(f"{d.name}/")
-            for f in sorted(x for x in root.iterdir() if x.is_file() and x.name != ADDON_FILE):
-                p.skipped.append(f.name)
-        if not p.skills:
-            raise AddonError("I found no skills in that addon (each one is a folder with a SKILL.md)")
-        if len(p.skills) > MAX_ADDON_SKILLS:
-            raise AddonError(f"that addon has {len(p.skills)} skills - at most {MAX_ADDON_SKILLS}")
-        names = [s[0] for s in p.skills]
-        dupes = sorted({n for n in names if names.count(n) > 1})
-        if dupes:
-            raise AddonError(f"that addon has two skills called {', '.join(dupes)}")
-        return p, tmp
+        return src, tmp, root, (root.name if root != work else fallback)
     except BaseException:
         tmp.cleanup()
         raise
 
 
-def _clashes(p: Plan) -> list[str]:
+def _plan_root(root: Path, fallback: str, source: str) -> Plan:
+    """Check every skill under ``root`` without touching Skills/."""
+    meta, _ = _read_md(root / ADDON_FILE) if (root / ADDON_FILE).is_file() else ({}, "")
+    try:
+        name = skills.clean_name(meta.get("name") or fallback)
+    except skills.SkillsError as e:
+        raise AddonError(f"that addon's name won't do: {e}") from None
+    p = Plan(name=name, version=(meta.get("version") or "1")[:20],
+             author=" ".join((meta.get("author") or "unknown").split())[:60],
+             description=" ".join((meta.get("description") or "").split())[:300],
+             source=source)
+    if (root / skills.SKILL_FILE).is_file():
+        _plan_skill(root, fallback if not meta.get("name") else name, p)
+    else:
+        for d in sorted(x for x in root.iterdir() if x.is_dir()):
+            if (d / skills.SKILL_FILE).is_file():
+                _plan_skill(d, d.name, p)
+            elif not d.name.startswith("."):
+                p.skipped.append(f"{d.name}/")
+        for f in sorted(x for x in root.iterdir() if x.is_file() and x.name != ADDON_FILE):
+            p.skipped.append(f.name)
+    if not p.skills:
+        raise AddonError(f"I found no skills in {name} (each one is a folder with a SKILL.md)")
+    if len(p.skills) > MAX_ADDON_SKILLS:
+        raise AddonError(f"{name} has {len(p.skills)} skills - at most {MAX_ADDON_SKILLS}")
+    names = [s[0] for s in p.skills]
+    dupes = sorted({n for n in names if names.count(n) > 1})
+    if dupes:
+        raise AddonError(f"{name} has two skills called {', '.join(dupes)}")
+    return p
+
+
+def plan(path: Any) -> tuple[Plan, tempfile.TemporaryDirectory]:
+    """Unpack and check an addon without touching Skills/. The caller keeps
+    the temp dir alive until it's done with the plan."""
+    src, tmp, root, fallback = _unpack(path)
+    try:
+        return _plan_root(root, fallback, str(src)), tmp
+    except BaseException:
+        tmp.cleanup()
+        raise
+
+
+def _clashes(plans: list[Plan]) -> list[str]:
     try:
         base = skills.root()
     except docs.DocsError as e:
         raise AddonError(str(e)) from None
-    return [s[0] for s in p.skills if (base / s[0]).exists()]
+    return [s[0] for p in plans for s in p.skills if (base / s[0]).exists()]
 
 
-def install(path: Any) -> str:
-    """Install an addon. Everything is checked before anything is written.
-    Returns one sentence for /addons."""
-    p, tmp = plan(path)
-    with tmp:
-        reg = installed()
-        if p.name in reg:
-            raise AddonError(f"an addon called {p.name} is already installed - "
-                             f"/addons remove {p.name} first")
-        clash = _clashes(p)
-        if clash:
-            raise AddonError(f"I already have a skill called {', '.join(clash)}, so I installed "
-                             "nothing (I never overwrite a skill)")
-        written: list[str] = []
-        try:
+def _write_plans(plans: list[Plan], reg: dict[str, dict]) -> None:
+    """Write every planned skill and add each addon to ``reg`` (not saved).
+    A failure part way moves what was written out again."""
+    done: list[tuple[str, list[str]]] = []
+    try:
+        for p in plans:
+            written: list[str] = []
+            done.append((p.name, written))
             for name, desc, text, planned, when in p.skills:
                 skills.write(name, desc, text, planned, when=when)
                 skills.audit("INSTALL", name, "-", p.name)
                 written.append(name)
-        except (skills.SkillsError, docs.DocsError) as e:
+            reg[p.name] = {"version": p.version, "author": p.author, "description": p.description,
+                           "source": p.source, "skills": written,
+                           "installed": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    except (skills.SkillsError, docs.DocsError) as e:
+        for addon, written in done:
+            reg.pop(addon, None)
             if written:
-                _move_out(p.name, written)
-            raise AddonError(f"installing stopped at a skill: {e} (nothing stayed installed)") from None
-        reg[p.name] = {"version": p.version, "author": p.author, "description": p.description,
-                       "source": p.source, "skills": written,
-                       "installed": time.strftime("%Y-%m-%dT%H:%M:%S")}
+                _move_out(addon, written)
+        raise AddonError(f"installing stopped at a skill: {e} (nothing stayed installed)") from None
+
+
+def install(path: Any) -> str:
+    """Install an addon, or every addon in a modpack zip. Everything is
+    checked before anything is written. Returns one sentence for /addons."""
+    src, tmp, root, fallback = _unpack(path)
+    with tmp:
+        if (root / MODPACK_FILE).is_file():
+            return _install_modpack(root, src)
+        p = _plan_root(root, fallback, str(src))
+        reg = installed()
+        if p.name in reg:
+            raise AddonError(f"an addon called {p.name} is already installed - "
+                             f"/addons remove {p.name} first")
+        clash = _clashes([p])
+        if clash:
+            raise AddonError(f"I already have a skill called {', '.join(clash)}, so I installed "
+                             "nothing (I never overwrite a skill)")
+        _write_plans([p], reg)
+        written = reg[p.name]["skills"]
         try:
             _save(reg)
         except OSError as e:
@@ -330,7 +372,7 @@ def install(path: Any) -> str:
         out += f". Skipped (not a skill or a script): {', '.join(p.skipped[:8])}"
         if len(p.skipped) > 8:
             out += f" and {len(p.skipped) - 8} more"
-    return out
+    return out + _reapply([p.name])
 
 
 def _move_out(addon: str, names: list[str]) -> Path:
@@ -371,6 +413,7 @@ def remove(name: Any) -> str:
         raise AddonError(f"I couldn't move {key}'s skills out: {e}") from None
     del reg[key]
     _save(reg)
+    _reapply()
     return f"removed {key} ({', '.join(names)}); its files are in {docs.rel_path(dest)}"
 
 
@@ -474,3 +517,206 @@ def parse_pack_args(arg: str) -> tuple[list[str], str | None, str]:
             names.append(words[i])
             i += 1
     return names, name, ver
+
+
+# --------------------------------------------------------------------------
+# Modpacks: a named set of addons, a flavour of Milo
+# --------------------------------------------------------------------------
+
+def render_modpack(name: str, description: str, addon_names: list[str]) -> str:
+    desc = " ".join(description.split()).replace('"', "'")
+    lines = "\n".join(f"- {a}" for a in addon_names) or "(no addons yet)"
+    return f'---\nname: {name}\ndescription: "{desc}"\n---\n\n{lines}\n'
+
+
+def _pack_file(name: Any) -> Path:
+    try:
+        return docs.resolve_in_dir(f"{MODPACKS_REL}/{skills.clean_name(name)}.md")
+    except (skills.SkillsError, docs.DocsError) as e:
+        raise AddonError(str(e)) from None
+
+
+def _read_modpack(f: Path) -> dict:
+    meta, body = _read_md(f)
+    addons_in: list[str] = []
+    for line in body.splitlines():
+        line = line.strip()
+        if line.startswith(("- ", "* ")):
+            try:
+                addons_in.append(skills.clean_name(line[2:].split("#", 1)[0].strip()))
+            except skills.SkillsError:
+                continue
+    return {"description": " ".join((meta.get("description") or "").split()),
+            "addons": list(dict.fromkeys(addons_in))}
+
+
+def modpacks() -> dict[str, dict]:
+    """Every pack file on the desktop by name. Never raises."""
+    try:
+        base = docs.resolve_in_dir(MODPACKS_REL)
+        files = sorted(base.glob("*.md")) if base.is_dir() else []
+    except (OSError, docs.DocsError):
+        return {}
+    out: dict[str, dict] = {}
+    for f in files:
+        try:
+            out[skills.clean_name(f.stem)] = _read_modpack(f)
+        except (AddonError, skills.SkillsError) as e:
+            ui.warn_once(f"modpack-{f.name}", f"modpack {f.name}: {e}")
+    return out
+
+
+def active() -> str:
+    """The modpack that's on, or "" when every addon is on."""
+    try:
+        return ACTIVE_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _off_for(pack_addons: list[str]) -> list[str]:
+    keep = set(pack_addons)
+    return [sk for a, e in installed().items() if a not in keep for sk in (e.get("skills") or [])]
+
+
+def _reapply(added: Any = ()) -> str:
+    """Apply the pack that's on again (after an install or remove). Returns a
+    note for the install message when an addon just ``added`` is left off."""
+    name = active()
+    if not name:
+        return ""
+    pack = modpacks().get(name)
+    if pack is None:
+        return f". The {name} modpack is on but its file is gone - /pack off turns everything on"
+    off = _off_for(pack["addons"])
+    try:
+        skills.set_switched_off(off)
+    except OSError as e:
+        return f". I couldn't update the switched-off list: {e}"
+    left_off = [a for a in added if a not in pack["addons"]]
+    return (f". The {name} modpack is on and doesn't list {', '.join(left_off)}, so it's "
+            f"switched off until it's added to Modpacks/{name}.md (then /pack use {name})"
+            if left_off else "")
+
+
+def modpack_use(name: Any) -> str:
+    """Switch to a modpack: addon skills outside it are switched off."""
+    packs = modpacks()
+    try:
+        key = skills.clean_name(name)
+    except skills.SkillsError as e:
+        raise AddonError(str(e)) from None
+    if key not in packs:
+        raise AddonError(f"no modpack called {key} (have: {', '.join(packs) or 'none'})")
+    pack = packs[key]
+    off = _off_for(pack["addons"])
+    try:
+        skills.set_switched_off(off)
+        ACTIVE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ACTIVE_FILE.write_text(key + "\n", encoding="utf-8")
+    except OSError as e:
+        raise AddonError(f"I couldn't switch packs: {e}") from None
+    reg = installed()
+    on = [a for a in pack["addons"] if a in reg]
+    missing = [a for a in pack["addons"] if a not in reg]
+    out = f"{key} is on: {', '.join(on) or 'no addons'}"
+    if off:
+        out += f"; switched off {len(off)} addon skill{'s' if len(off) != 1 else ''}"
+    if missing:
+        out += f"; not installed: {', '.join(missing)}"
+    return out + ". My own skills stay on"
+
+
+def modpack_off() -> str:
+    """Every installed addon on again."""
+    try:
+        skills.set_switched_off([])
+        ACTIVE_FILE.unlink(missing_ok=True)
+    except OSError as e:
+        raise AddonError(f"I couldn't turn the addons back on: {e}") from None
+    return "no modpack: every addon is on"
+
+
+def modpack_save(name: Any) -> str:
+    """Write the addons installed now as a new pack file. Never overwrites."""
+    f = _pack_file(name)
+    if f.exists():
+        raise AddonError(f"{docs.rel_path(f)} is already there - pick another name")
+    names = sorted(installed())
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(render_modpack(f.stem, "Saved from the addons installed on "
+                                    + time.strftime("%Y-%m-%d"), names), encoding="utf-8")
+    except OSError as e:
+        raise AddonError(f"I couldn't save that modpack: {e}") from None
+    return f"saved {docs.rel_path(f)} with {', '.join(names) or 'no addons'}"
+
+
+def modpack_lines() -> list[str]:
+    """One line per pack, for /pack."""
+    on, reg = active(), installed()
+    out = []
+    for name, pack in modpacks().items():
+        missing = [a for a in pack["addons"] if a not in reg]
+        out.append(("* " if name == on else "  ") + f"{name}: {', '.join(pack['addons']) or 'no addons'}"
+                   + (f"  (not installed: {', '.join(missing)})" if missing else ""))
+    return out
+
+
+def _install_modpack(root: Path, src: Path) -> str:
+    """Every addon in a modpack zip or folder, checked together, then the pack
+    file. An addon already installed under the same name is kept as it is."""
+    meta, body = _read_md(root / MODPACK_FILE)
+    f = _pack_file(meta.get("name") or root.name)
+    if f.exists():
+        raise AddonError(f"a modpack called {f.stem} is already on the desktop - I installed nothing")
+    reg = installed()
+    plans: list[Plan] = []
+    kept: list[str] = []
+    tmps: list[tempfile.TemporaryDirectory] = []
+    try:
+        for entry in sorted(root.iterdir()):
+            if entry.name.startswith((".", "__MACOSX")) or entry.name == MODPACK_FILE:
+                continue
+            if entry.is_dir():
+                p = _plan_root(entry, entry.name, f"{src} > {entry.name}")
+            elif entry.suffix.lower() == ".zip":
+                p, t = plan(str(entry))
+                tmps.append(t)
+                p.source = f"{src} > {entry.name}"
+            else:
+                continue
+            if p.name in reg:
+                kept.append(p.name)
+                continue
+            if any(q.name == p.name for q in plans):
+                raise AddonError(f"that modpack holds two addons called {p.name}")
+            plans.append(p)
+        if not plans and not kept:
+            raise AddonError("I found no addons in that modpack")
+        all_skills = [s[0] for p in plans for s in p.skills]
+        dupes = sorted({n for n in all_skills if all_skills.count(n) > 1})
+        if dupes:
+            raise AddonError(f"two addons in that modpack both have {', '.join(dupes)}")
+        clash = _clashes(plans)
+        if clash:
+            raise AddonError(f"I already have a skill called {', '.join(clash)}, so I installed "
+                             "nothing (I never overwrite a skill)")
+        _write_plans(plans, reg)
+        _save(reg)
+    finally:
+        for t in tmps:
+            t.cleanup()
+    listed = _read_modpack(root / MODPACK_FILE)["addons"] or [p.name for p in plans] + kept
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(render_modpack(f.stem, " ".join((meta.get("description") or "").split()), listed),
+                     encoding="utf-8")
+    except OSError as e:
+        raise AddonError(f"the addons are in, but I couldn't save the modpack file: {e}") from None
+    out = f"installed the {f.stem} modpack: {', '.join(p.name for p in plans) or 'nothing new'}"
+    if kept:
+        out += f" (already had {', '.join(kept)}, kept mine)"
+    if any(s[3] for p in plans for s in p.skills):
+        out += ". Their scripts still need my friend's okay the first time they run"
+    return out + f". /pack use {f.stem} switches to it" + _reapply([p.name for p in plans])
