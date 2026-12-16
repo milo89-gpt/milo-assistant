@@ -236,7 +236,10 @@ print("== no task -> one round ==")
 reset()
 script[0] = lambda i, offered: ("set_task", {"task": ""}) if i == 0 else ("check_time", {})
 loop._reply("do a bunch of stuff")
-check("one round", len(calls) == N + 1 and new_turns[0] == 0, (len(calls), new_turns[0]))
+# The bare set_task step is free (tools.FREE_TOOLS), so N work steps follow it.
+check("one round", len(calls) == N + 2 and new_turns[0] == 0, (len(calls), new_turns[0]))
+check("a bookkeeping-only step is free", loop._spends_budget(["set_task"], 0) is False
+      and loop._spends_budget(["set_task", "web_search"], 0) is True)
 
 print("== a short job gets no task ==")
 reset()
@@ -272,7 +275,8 @@ round2_first = N + 1
 script[0] = lambda i, offered: (("set_task", {"task": "", "result": "job done"}) if i == round2_first
                                 else ("check_time", {}))
 loop._reply("do the job")
-check("stops after round 2", len(calls) == 2 * (N + 1) and new_turns[0] == 1,
+# Round 2's bare set_task step is free (tools.FREE_TOOLS): one extra call, same rounds.
+check("stops after round 2", len(calls) == 2 * (N + 1) + 1 and new_turns[0] == 1,
       (len(calls), new_turns[0]))
 
 print("== all failing ==")

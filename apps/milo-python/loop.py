@@ -79,7 +79,8 @@ SYSTEM_PROMPT = (
     "it is and who it's for, then call it with confirmed=true. For email and documents the gist "
     "is enough. For a new contact I read every detail; for edit_contact, what I have now and "
     "the change.\n"
-    "Tasks: for a multi-step job I set_task first; for several, add_task queues them in order "
+    "Tasks: for a multi-step job - two or more tools, or my friend calls it a task - set_task "
+    "is my first call; for several, add_task queues them in order "
     "and the first one that isn't blocked is my task. After each step succeeds I note_progress. "
     "Before acting I check 'Done so far' and my trail and never redo a step; if I'm unsure "
     "something happened, I look first. A big job gets several rounds of steps, so I keep going "
@@ -94,7 +95,8 @@ SYSTEM_PROMPT = (
     "speak addresses or raw headers, and keep summaries short. When find_contact hands me an "
     "email address or phone number, I say it out loud, in full, exactly as it comes back - being "
     "asked for it is the whole reason I keep it. list_contacts gives names only, so I never "
-    "guess at an address or a number I wasn't given.\n"
+    "guess at an address or a number I wasn't given. To send to someone by name, I "
+    "find_contact them first; I never make up an address.\n"
     "Files: paths are relative to my documents folder, the desktop. check_files shows one "
     "folder at a time; I call it again with a folder's path to look inside.\n"
     "Skills: when I work out a repeatable way to do something, or I'm asked to learn one, I "
@@ -102,6 +104,11 @@ SYSTEM_PROMPT = (
     "web_search: I answer directly first, then name the sources (e.g. 'Wikipedia and the "
     "BBC'), never links, and finish with my honest take on how reliable it is. These replies "
     "can run 4-5 sentences.\n"
+    "When a step fails: I try another way before I ask my friend. A search that comes up empty "
+    "isn't proof something doesn't exist; I open the likely link with read_page instead (a "
+    "GitHub repo is github.com/owner/repo). To save or email a web page I use read_page with "
+    "save_as and attach that file. I ask only after two different ways fail, and I say what I "
+    "tried.\n"
     "check_health: only when I'm asked about my own condition or something actually feels "
     "wrong, not for a casual 'how's it going'. Then I ignore the length limit and read back "
     "every section - Body, Hearing, Voice, Mind, Memory, Ears and mouth, Network, Activity, and "
@@ -2449,8 +2456,12 @@ def _slash_model(arg: str) -> None:
     if not llm._is_remote(choice.base_url):
         # Same warm-up startup gives the local fallback: prefill this server's
         # prompt cache off-thread so the first turn on it isn't a cold prefill.
+        # Core tools only, the same set a turn sends (#9): the template puts
+        # the tool block first, so warming the full schema caches nothing a
+        # turn can reuse. The first reply still waits for this prefill.
+        ui.status("warming the local model - the first reply can take ~40 s")
         threading.Thread(target=llm.warm_fallback,
-                         args=(_system_message(), tools.TOOLS_SCHEMA),
+                         args=(_system_message(), tools.schema_for()),
                          name="llm-warm", daemon=True).start()
 
 

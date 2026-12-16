@@ -174,6 +174,7 @@ Both request paths now go through `llm._post`, which re-POSTs on the statuses in
 | `RETRY_WAIT_CAP_S` | 8.0 | Ceiling on any single wait. Worst case is 1 wait ≈ 8 s before the fallback. |
 | `CONNECT_TIMEOUT_S` | 3 | Connect timeout for the remote endpoint only, so a dead network falls back in seconds rather than after `STREAM_TIMEOUT_S`. |
 | `STREAM_TIMEOUT_S` | 60 | Was a bare literal inside `stream_chat`; now a named constant. Bounds the gap *between* SSE chunks, not the whole reply. |
+| `LOCAL_READ_TIMEOUT_S` | 180 | Read timeout for a **loopback** endpoint instead (never less than the caller's). llama-server sends no headers until prefill is done, ~55 t/s on CPU: a cold 2.2k-token prompt is ~40 s, and a turn queued behind the warm-up waits for that too. A dead local server refuses at once, so this only gives a working one room. |
 
 `_retry_wait_s` prefers the server's own `Retry-After` (Groq sends fractional
 seconds, e.g. `7.66`) rather than a flat 2 s, because its 429s are usually a
@@ -232,6 +233,21 @@ prints as before.
   (`failed to find available cells in kv cache`), every checkpoint is dropped
   (`pos_next = 0`), and the turn re-prefills from zero (~110 s) and times out.
   This was the observed failure, not prompt growth: memory is ~3% of the prompt.
+- **Checkpoints every 512 tokens** (`-b 512 -ub 512 -cpent 512`). Qwen3.5 is
+  hybrid/recurrent, so llama-server can only reuse the cache from a saved
+  checkpoint, and by default those exist only 4 and ~516 tokens before the end
+  of each prompt. The template puts the tool schemas first, then the system
+  text with the per-minute clock line, then history, so a moved clock re-read
+  the whole history. Measured 2026-12-15: a 3.7k turn re-reads ~2.0k (~41 s)
+  instead of all of it (~70 s, past the old 60 s timeout). An **exact** repeat
+  of the last prompt still re-prefills from zero (a llama.cpp edge case); real
+  turns never repeat. The fix after this is moving the clock line out of the
+  system message, so history stops being re-read at all.
+- **`/model local` warms with `tools.schema_for()`**, the same set a turn
+  sends. It used to warm with the full `TOOLS_SCHEMA`, so nothing it cached
+  matched (the tool block comes first), and the first turn queued behind a
+  ~6k-token warm-up and then cold-prefilled its own prompt: the 60 s
+  `Read timed out` seen on 2026-12-15.
 - **A tool call written as text is never spoken.** When the local model's call
   doesn't parse, llama-server returns `<tool_call> <function=...>` as content.
   `loop._LeakFilter` holds back anything that could start such a marker (it can
@@ -358,7 +374,7 @@ so no call site changed.
 |---|---|---|
 | `127.0.0.1:8081` | Embeddings: `llama-server --embeddings --pooling mean` with `nomic-embed-text-v1.5.Q4_K_M.gguf`. 768-dim. **This is the one llama-server the normal flow still needs** (`start-llama-embed.cmd`). | Optional — memory gracefully disables itself if down. |
 | `127.0.0.1:8082` | STT: `whisper-server`, warm/low-latency path. `stt.py` falls back to the `whisper-cli.exe` subprocess when it's down. | Optional. |
-| `127.0.0.1:8080` | Chat: `llama-server` with Qwen3.5-4B Q4_K_M (single-file `Qwen3.5-4B-Q4_K_M.gguf`). CPU-only (`-ngl 0`), ctx 16384, one slot (`-np 1`), `--jinja --reasoning off`. `--reasoning off` is **required**: Qwen3.5's template defaults thinking on, and the loop would otherwise speak the `<think>` reasoning aloud. | **Fallback** — answers when Groq fails (see [Falling back to local llama-server](#falling-back-to-local-llama-server)). Optional: without it a Groq failure is just an error line. Its prompt cache is warmed at startup. |
+| `127.0.0.1:8080` | Chat: `llama-server` with Qwen3.5-4B Q4_K_M (single-file `Qwen3.5-4B-Q4_K_M.gguf`). CPU-only (`-ngl 0`), ctx 16384, one slot (`-np 1`), a checkpoint every 512 tokens (`-b 512 -ub 512 -cpent 512`), `--jinja --reasoning off`. `--reasoning off` is **required**: Qwen3.5's template defaults thinking on, and the loop would otherwise speak the `<think>` reasoning aloud. | **Fallback** — answers when Groq fails (see [Falling back to local llama-server](#falling-back-to-local-llama-server)). Optional: without it a Groq failure is just an error line. Its prompt cache is warmed at startup. |
 
 All three answer `GET /health` with `{"status":"ok"}` in ~10-20 ms, which is what
 `check_health` probes. Do **not** substitute a TCP-listen check: `llama-server`
@@ -708,7 +724,10 @@ markdown steps) and optionally `scripts/*.py`.
 - **`read_skill` is free.** `_reply` counts an iteration whose calls are all in
   `tools.FREE_TOOLS` against nothing, up to `FREE_SKILL_READS` (2) per turn, so
   reading a skill doesn't cost a step of following it. `_spends_budget` is the
-  pure rule.
+  pure rule. The task bookkeeping (`set_task`, `plan_task`, `note_progress`) is
+  in `FREE_TOOLS` too: a four-step job plus `set_task` used to be exactly
+  `MAX_TOOL_CALLS`, so the last step did the work, none was left to clear the
+  task, and the next round redid the job (a second file, and a second email).
 - **`write_skill` is ungated on purpose** (the user's call: fast and loose; the
   gate is on *running* a script, below). It
   validates everything before writing — name `[a-z0-9-]{1,40}`, no path-like or
@@ -2016,6 +2035,18 @@ passes through the model, so a README isn't cut at `READ_PAGE_MAX_CHARS` or
 retyped into `create_doc`, and the name goes straight into `send_email`'s
 `attachments`. Ungated, like the folder tools: it only ever creates a file.
 Smoke: `_smoke_web.py` `test_save_as` (temp `DOCS_DIR`, real desktop checked).
+
+**Trying another way before asking.** `SYSTEM_PROMPT`'s "When a step fails" line:
+an empty search isn't proof something doesn't exist, so open the likely link
+with `read_page` (a GitHub repo is `github.com/owner/repo`); save or email a page
+with `read_page` + `save_as`; ask only after two different ways fail. The
+"Tasks" line makes `set_task` the first call for any job of two or more tools.
+And sending to someone by name goes through `find_contact` first (also in the
+`send_email` `to` description): without that, a live test emailed a made-up
+`friend@example.com`. Measured 2026-12-15 on `gpt-oss-120b`, "find the GitHub
+repo wr-max52/openspace-game, save the readme as Readme2will, and email it to
+Will" went `set_task` → `web_search` → `read_page(save_as)` → `find_contact` →
+`send_email(attachments)` in one round, ~3.5 s.
 
 The `web-search-main/` directory contains an
 **unrelated** MCP server (TypeScript, Google-targeted, `div.g` selectors) that
