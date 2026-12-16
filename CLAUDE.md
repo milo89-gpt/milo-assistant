@@ -2008,6 +2008,15 @@ handed. Now a bare domain (`_DOMAIN_RE`: `github.com/owner/repo`,
 link (`_with_scheme`) before `web.check_url` checks it as usual. Smoke:
 `_smoke_web.py` `test_links_open_web`.
 
+**`read_page(url, save_as=...)` saves a page instead of reading it back.** The
+whole page text goes to a new desktop file through `docs.write_doc` (never
+overwrites, a taken name is numbered, contained to `DOCS_DIR`), and the result
+is the saved name plus a `SAVED_PREVIEW_CHARS` (600) preview. The text never
+passes through the model, so a README isn't cut at `READ_PAGE_MAX_CHARS` or
+retyped into `create_doc`, and the name goes straight into `send_email`'s
+`attachments`. Ungated, like the folder tools: it only ever creates a file.
+Smoke: `_smoke_web.py` `test_save_as` (temp `DOCS_DIR`, real desktop checked).
+
 The `web-search-main/` directory contains an
 **unrelated** MCP server (TypeScript, Google-targeted, `div.g` selectors) that
 was the original inspiration — currently **not wired into Milo**. Future wire-in

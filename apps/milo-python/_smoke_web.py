@@ -511,10 +511,55 @@ def test_links_open_web() -> None:
     check("read_page opens a link given without https", "hello there" in out, out)
 
 
+def test_save_as() -> None:
+    import docs
+    import shutil
+    import tempfile
+    from pathlib import Path
+    real_dir = docs.DOCS_DIR
+    before = sorted(p.name for p in Path(real_dir).iterdir()) if Path(real_dir).is_dir() else []
+    tmp = Path(tempfile.mkdtemp(prefix="milo-web-smoke-"))
+    docs.DOCS_DIR = tmp
+    try:
+        readme = ("# Desert Spaceport\n\n" + "word " * 2000).encode()   # ~10k chars
+        FakeSession.routes = {"https://example.com/README.md": FakeResp(
+            200, {"Content-Type": "text/plain; charset=utf-8"}, readme)}
+        out = tools.dispatch("read_page", {"url": "https://example.com/README.md",
+                                           "save_as": "Readme2will"})
+        saved = tmp / "Readme2will.md"
+        check("save_as writes the page to the documents folder", saved.is_file(), out)
+        body = saved.read_text(encoding="utf-8") if saved.is_file() else ""
+        check("the whole page is saved, not cut at the read cap",
+              body.startswith("# Desert Spaceport") and len(body) > tools.READ_PAGE_MAX_CHARS,
+              f"{len(body)} chars")
+        check("the result names the file to attach", "attach Readme2will.md" in out, out[:160])
+        check("the result is a preview, not the whole page",
+              len(out) < tools.SAVED_PREVIEW_CHARS + 400, f"{len(out)} chars")
+        out2 = tools.dispatch("read_page", {"url": "https://example.com/README.md",
+                                            "save_as": "Readme2will"})
+        check("a taken name gets a number, never an overwrite",
+              (tmp / "Readme2will-2.md").is_file() and "already taken" in out2, out2[:160])
+        out3 = tools.dispatch("read_page", {"url": "https://example.com/README.md",
+                                            "save_as": "../escape"})
+        check("save_as can't leave the documents folder",
+              not (tmp.parent / "escape.md").exists(), out3[:160])
+        try:
+            att = docs.find_file("Readme2will.md")
+            check("send_email's attachment lookup finds the saved file", att == saved, str(att))
+        except docs.DocsError as e:
+            check("send_email's attachment lookup finds the saved file", False, str(e))
+    finally:
+        docs.DOCS_DIR = real_dir
+        shutil.rmtree(tmp, ignore_errors=True)
+    after = sorted(p.name for p in Path(real_dir).iterdir()) if Path(real_dir).is_dir() else []
+    check("the real desktop is untouched", before == after)
+
+
 def main() -> int:
     for test in (test_html_page, test_too_big, test_local_refused, test_redirects,
                  test_kinds, test_cleaning, test_timeout, test_rebinding, test_tool,
-                 test_search, test_links_open_web):
+                 test_search, test_links_open_web,
+                 test_save_as):
         test()
     print()
     if FAILED:
