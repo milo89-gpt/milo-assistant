@@ -570,7 +570,12 @@ Memory can't help: it's written at sleep and read at startup. The fixes:
   refusal while a list task is current, and `add_task` no longer drops it). The task
   `set_task` made last (`meta.set_task_id`) is **reworded in place**, steps kept, when
   he sets it again in new words; a text already in the list is brought to the front
-  rather than copied. Code seeds a task from the transcript when a
+  rather than copied. It is also kept as **one** hot memory, id
+  `tools.TASK_MEMORY_ID` (`task-active`): a new task replaces it, clearing deletes
+  it, and `add_task` writes none (`tasks.db` is the record). It used to add a
+  `task-active-<timestamp>` row at score 1.0 per call and never remove it, and
+  since only the 10 newest hot rows reach the prompt, finished jobs pushed real
+  memories out. Code seeds a task from the transcript when a
   turn **runs out of steps** after `TASK_SEED_MIN_CALLS` (2) calls with none set (he
   doesn't reliably call it), so the job carries into another round; a `set_task` in the
   same turn blocks the seed so clearing sticks. A seeded task (`loop._seeded_task`) is

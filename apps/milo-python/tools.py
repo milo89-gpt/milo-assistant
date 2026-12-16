@@ -67,7 +67,6 @@ import json
 import os
 import re
 import sqlite3
-import uuid
 from collections.abc import Callable
 from email.utils import parseaddr
 from datetime import datetime
@@ -1176,6 +1175,23 @@ def _tool_check_time(args: dict[str, Any]) -> str:
     return datetime.now().strftime("%A, %B %#d %Y, %#I:%M %p")
 
 
+# The current set_task task as one hot memory, under one fixed id: store_hot is
+# INSERT OR REPLACE, so a new task replaces it, and clearing the task deletes it.
+# It used to be task-active-<timestamp>, never removed, at score 1.0: every task
+# ever set stayed among the newest hot rows, and only the 10 newest are put in
+# his prompt, so finished jobs pushed real memories out (24 had piled up).
+TASK_MEMORY_ID = "task-active"
+
+
+def _forget_task_memory() -> None:
+    if not _MEMORY_OK:
+        return
+    try:
+        memory.delete_hot(TASK_MEMORY_ID)
+    except Exception as e:
+        ui.warn_once("task-memory", f"task memory not cleared: {type(e).__name__}")
+
+
 def _remember_task(mem_id: str, content: str, score: float, topic: str, task: str) -> None:
     """Best-effort: the task is already set, so a down embed server must not
     turn that into a failed call (he'd retry set_task over and over)."""
@@ -1287,9 +1303,8 @@ def _tool_set_task(args: dict[str, Any]) -> str:
     if _normalize_task(text):
         task = set_task_text(text, str(args.get("done_when") or ""))
         _active_groups.add("tasks")   # the rest of the task tools, from the next step
-        # Store the active task as a memory so it persists and is injected
-        _remember_task(f"task-active-{int(datetime.now().timestamp())}",
-                       f"I am currently working on: {task}", 1.0, "current task", task)
+        _remember_task(TASK_MEMORY_ID, f"I am currently working on: {task}", 1.0,
+                       "current task", task)
         return f"Noted: {task}"
     cur = _current()
     if cur is None:
@@ -1298,6 +1313,7 @@ def _tool_set_task(args: dict[str, Any]) -> str:
     if refused:
         return (f"Not cleared. {refused} Call set_task with task \"\" and result "
                 "\"<one line>\".")
+    _forget_task_memory()
     nxt = get_task()
     return (f"Cleared. Next up: {nxt}" if nxt else "Cleared. Nothing in progress.") + _take_offer()
 
@@ -1312,9 +1328,7 @@ def _tool_add_task(args: dict[str, Any]) -> str:
     if not pairs:
         return "Nothing added - no tasks given, or the list is full."
     for t, when in pairs:
-        tasks.create(t, origin=_origin, done_when=when)
-        _remember_task(f"task-list-{int(datetime.now().timestamp())}-{uuid.uuid4().hex[:4]}",
-                       f"Task added to my list: {t}", 0.7, "task list", t)
+        tasks.create(t, origin=_origin, done_when=when)   # tasks.db is the record
     return f"Added {len(pairs)}. Working on: {get_task()}"
 
 
