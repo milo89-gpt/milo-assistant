@@ -1981,8 +1981,25 @@ The loop runs without recall/writeback rather than refusing to start.
 
 ## Web search
 
-`tools.py:_tool_web_search` scrapes DuckDuckGo's HTML endpoint inline
-(no API key, no JS). The `web-search-main/` directory contains an
+`tools.py:_tool_quick_search` tries three places, no API key anywhere:
+
+1. **GitHub's API** first, when the query names a repo (`github`, `repo`, or an
+   `owner/repo` shape). Spoken owners are squeezed (`WR-MAX 5.2` → `wr-max52`),
+   every owner guess gets the exact `/repos/owner/name` try before any gets a
+   fuzzy match against that owner's repo list (whisper mishears names:
+   `openspace1word-game` → `openspace-game`), then GitHub's own search. A hit
+   carries the raw README link, so the next step is one `read_page`.
+2. **DuckDuckGo's HTML page.** Since Dec 2026 it answers scrapes with a bot
+   check (HTTP 202, "anomaly"), which raises `_Blocked`.
+3. **Bing's HTML page** (`li.b_algo`; links unwrapped from `ck/a?u=a1<base64>`).
+
+A search where an engine was blocked or unreachable says so (`BLOCKED_SEARCH`:
+"this says nothing about whether it exists"). The old result, `No results ...
+(search may be rate-limited)`, made Milo tell his friend four times that a
+public repo didn't exist. Any search, failed or not, turns on the `web` group so
+`read_page` is there for a guessed link. Smoke: `_smoke_web.py` `test_search`.
+
+The `web-search-main/` directory contains an
 **unrelated** MCP server (TypeScript, Google-targeted, `div.g` selectors) that
 was the original inspiration — currently **not wired into Milo**. Future wire-in
 would make `web_search` go through the MCP server instead of inline scraping;

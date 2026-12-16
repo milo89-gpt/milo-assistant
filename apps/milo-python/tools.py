@@ -941,7 +941,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                    "0.7 important, 0.4 useful, 0.1 small talk."}},
         ["learnings"]),
     _fn("web_search",
-        "Search the web with DuckDuckGo: titles, snippets, links. For current events or facts "
+        "Search the web (GitHub first for repos, then DuckDuckGo, then Bing): titles, snippets, links. For current events or facts "
         "you're unsure of. To read a result, pass its link to read_page. To interact with a "
         "site, use the 'browse-web' skill.",
         {"query": _s("Search query."),
@@ -1613,26 +1613,129 @@ def _unwrap_ddg_url(href: str) -> str:
     return href
 
 
-def _tool_quick_search(args: dict[str, Any]) -> str:
-    query = (args.get("query") or "").strip()
-    if not query:
-        return "No query provided."
+# web_search tries three places, because one scraped engine is a single point of
+# failure: DuckDuckGo started answering every scrape with a bot-check page (HTTP
+# 202, "anomaly") in Dec 2026, and Milo read the empty result as "that doesn't
+# exist". GitHub's API goes first when the query names a repo (keyless, exact);
+# then DuckDuckGo; then Bing's HTML page. A blocked search says it was blocked.
+SEARCH_TIMEOUT_S = 6
+BING_URL = "https://www.bing.com/search"
+GITHUB_API = "https://api.github.com"
+BLOCKED_SEARCH = ("The search engines blocked me just now, so this says nothing about "
+                  "whether it exists. If I can guess the page's link, read_page can open it "
+                  "directly (a GitHub repo is github.com/owner/repo).")
+# Words that mean "GitHub" but aren't part of a repo's name.
+_GH_WORDS = {"github", "git", "hub", "repo", "repos", "repository", "repositories",
+             "readme", "readme.md", "the", "a", "for", "on", "of", "find", "project", "code"}
+_SLASH_RE = re.compile(r"([\w.-]+(?:\s+[\w.-]+){0,2})\s*/\s*([\w.-]+)")
 
-    try:
-        n = int(args.get("num_results", 5))
-    except (TypeError, ValueError):
-        n = 5
-    n = max(1, min(10, n))
 
-    r = requests.post(
-        DDG_HTML_URL,
-        data={"q": query},
-        headers={"User-Agent": _BROWSER_UA},
-        timeout=10,
-    )
+class _Blocked(Exception):
+    """An engine answered with a bot check instead of results."""
+
+
+def _gh_get(path: str, **params: Any) -> Any:
+    r = requests.get(f"{GITHUB_API}{path}", params=params or None, timeout=SEARCH_TIMEOUT_S,
+                     headers={"Accept": "application/vnd.github+json",
+                              "User-Agent": "milo-voice-agent"})
+    if r.status_code == 404:
+        return None
+    r.raise_for_status()
+    return r.json()
+
+
+def _gh_hit(repo: dict[str, Any]) -> dict[str, str]:
+    name = repo.get("full_name") or ""
+    branch = repo.get("default_branch") or "main"
+    desc = (repo.get("description") or "").strip()
+    return {"title": f"{name} (GitHub repo)",
+            "url": repo.get("html_url") or f"https://github.com/{name}",
+            "snippet": (f"{desc} " if desc else "")
+                       + f"README: https://raw.githubusercontent.com/{name}/{branch}/README.md"}
+
+
+def _gh_owner_candidates(before_slash: str) -> list[str]:
+    """Owners a spoken 'owner/repo' could mean: the last one to three words before
+    the slash, squeezed ("WR-MAX 5.2" -> "wr-max52"). Narrowest first."""
+    words = before_slash.split()
+    out: list[str] = []
+    for k in range(1, len(words) + 1):
+        cand = re.sub(r"[\s.]", "", "".join(words[-k:])).strip("-").lower()
+        if cand and cand not in _GH_WORDS and cand not in out and re.fullmatch(r"[\w-]{1,39}", cand):
+            out.append(cand)
+    return out
+
+
+def _gh_close(owner: str, names: list[str], n: int) -> list[dict[str, str]]:
+    """That owner's repos whose name is close to one of `names` (whisper mishears)."""
+    import difflib
+    repos = _gh_get(f"/users/{owner}/repos", per_page=100, sort="updated") or []
+    by_name = {r["name"].lower(): r for r in repos}
+    close: list[str] = []
+    for name in names:
+        for c in difflib.get_close_matches(name.lower(), list(by_name), n=n, cutoff=0.6):
+            if c not in close:
+                close.append(c)
+    return [_gh_hit(by_name[c]) for c in close[:n]]
+
+
+def _github_search(query: str, n: int) -> list[dict[str, str]]:
+    """Repos the query names, best first: an exact owner/repo under any reading of
+    the owner, then a close name among a real owner's repos, then GitHub's own
+    search. Every owner guess gets the exact try before any gets the loose one,
+    so "WR-MAX 5.2/x" isn't won by a real user called "52"."""
+    text = re.sub(r"https?://", "", query, flags=re.I)
+    text = re.sub(r"\b(?:www\.)?github\.com\s*/\s*", " ", text, flags=re.I)
+    pairs: list[tuple[str, str]] = []
+    for m in _SLASH_RE.finditer(text):
+        name = m.group(2).strip(".-")
+        if name.lower().endswith(".git"):
+            name = name[:-4]
+        pairs += [(o, name) for o in _gh_owner_candidates(m.group(1))]
+    for owner, name in pairs:
+        repo = _gh_get(f"/repos/{owner}/{name}")
+        if repo:
+            return [_gh_hit(repo)]
+    for owner, name in pairs:
+        hits = _gh_close(owner, [name], n)
+        if hits:
+            return hits
+    words = [w.strip(".,:;!?") for w in re.split(r"[\s/]+", text.lower())]
+    words = [w for w in words if w and w not in _GH_WORDS]
+    if not words:
+        return []
+    found = _gh_get("/search/repositories", q=" ".join(words), per_page=n) or {}
+    if found.get("items"):
+        return [_gh_hit(r) for r in found["items"][:n]]
+    # No slash and no hit: a word that looks like a username (has a digit or a
+    # hyphen) may be the owner, and the rest the repo's name.
+    for owner in [w for w in words if re.fullmatch(r"[\w-]{2,39}", w)
+                  and re.search(r"[\d-]", w)][:3]:
+        rest = [w for w in words if w != owner]
+        if rest:
+            hits = _gh_close(owner, rest + ["-".join(rest)], n)
+            if hits:
+                return hits
+    for w in sorted(words, key=len, reverse=True)[:2]:
+        found = _gh_get("/search/repositories", q=w, per_page=n) or {}
+        if found.get("items"):
+            return [_gh_hit(r) for r in found["items"][:n]]
+    return []
+
+
+def _wants_github(query: str) -> bool:
+    low = query.lower()
+    return ("github" in low or bool(re.search(r"\brepo(?:s|sitory|sitories)?\b", low))
+            or bool(_SLASH_RE.search(re.sub(r"https?://\S+", "", low))))
+
+
+def _ddg_search(query: str, n: int) -> list[dict[str, str]]:
+    r = requests.post(DDG_HTML_URL, data={"q": query}, headers={"User-Agent": _BROWSER_UA},
+                      timeout=SEARCH_TIMEOUT_S)
+    if r.status_code == 202 or "anomaly" in r.text[:20000].lower():
+        raise _Blocked("duckduckgo")
     r.raise_for_status()
     soup = BeautifulSoup(r.text, "html.parser")
-
     results: list[dict[str, str]] = []
     for el in soup.select("div.result"):
         if len(results) >= n:
@@ -1649,15 +1752,89 @@ def _tool_quick_search(args: dict[str, Any]) -> str:
             "url": url,
             "snippet": snippet_el.get_text(separator=" ", strip=True) if snippet_el else "",
         })
+    return results
+
+
+def _unwrap_bing_url(href: str) -> str:
+    """Bing wraps results as bing.com/ck/a?...&u=a1<base64url of the real link>."""
+    import base64
+    from urllib.parse import urlparse, parse_qs
+    if "bing.com/ck/" not in href:
+        return href
+    u = (parse_qs(urlparse(href).query).get("u") or [""])[0]
+    if not u.startswith("a1"):
+        return ""
+    b = u[2:]
+    try:
+        return base64.urlsafe_b64decode(b + "=" * (-len(b) % 4)).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return ""
+
+
+def _bing_search(query: str, n: int) -> list[dict[str, str]]:
+    r = requests.get(BING_URL, params={"q": query},
+                     headers={"User-Agent": _BROWSER_UA, "Accept-Language": "en-US,en;q=0.8"},
+                     timeout=SEARCH_TIMEOUT_S)
+    r.raise_for_status()
+    soup = BeautifulSoup(r.text, "html.parser")
+    results: list[dict[str, str]] = []
+    for el in soup.select("li.b_algo"):
+        if len(results) >= n:
+            break
+        a = el.select_one("h2 a")
+        if not a:
+            continue
+        url = _unwrap_bing_url(a.get("href") or "")
+        if not url.startswith("http"):
+            continue
+        snip = el.select_one(".b_caption p") or el.select_one("p")
+        results.append({"title": a.get_text(separator=" ", strip=True), "url": url,
+                        "snippet": snip.get_text(separator=" ", strip=True) if snip else ""})
+    if not results and re.search(r"captcha|unusual traffic", r.text[:30000], re.I):
+        raise _Blocked("bing")
+    return results
+
+
+def _tool_quick_search(args: dict[str, Any]) -> str:
+    query = (args.get("query") or "").strip()
+    if not query:
+        return "No query provided."
+
+    try:
+        n = int(args.get("num_results", 5))
+    except (TypeError, ValueError):
+        n = 5
+    n = max(1, min(10, n))
+
+    _active_groups.add("web")   # read_page, for a result or a guessed link, next step
+    results: list[dict[str, str]] = []
+    blocked = errors = 0
+    if _wants_github(query):
+        try:
+            results = _github_search(query, n)
+        except (requests.RequestException, ValueError):
+            errors += 1
+    if not results:
+        for engine in (_ddg_search, _bing_search):
+            try:
+                results = engine(query, n)
+            except _Blocked:
+                blocked += 1
+                continue
+            except requests.RequestException:
+                errors += 1
+                continue
+            if results:
+                break
 
     if not results:
-        # DDG occasionally serves a rate-limit page; surface a clear message so
-        # the LLM can apologize instead of fabricating results.
-        return f"No results for {query!r} (search may be rate-limited)."
+        if blocked or errors:
+            return f"No results for {query!r}. {BLOCKED_SEARCH}"
+        return (f"No results for {query!r}. Try fewer or different words, or read_page "
+                "on a link you can guess.")
 
     lines = [f"{i}. {h['title']} - {h['snippet']} ({h['url']})"
-             for i, h in enumerate(results, 1)]
-    _active_groups.add("web")   # read_page, to open one of these from the next step
+             for i, h in enumerate(results[:n], 1)]
     return "\n".join(lines)
 
 
