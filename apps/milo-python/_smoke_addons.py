@@ -151,6 +151,10 @@ def test_folder_and_single_skill(tmp: Path) -> None:
     msg = addons.install("Downloads/yard.zip")
     check("a path relative to the desktop works", "installed yard" in msg, msg)
 
+    wrapped = make_zip(tmp / "seedbox.zip", {"seedbox/sprout/SKILL.md": SKILL.format(n="sprout", d="Sprout", w="sprout")})
+    msg = addons.install(str(wrapped))
+    check("a folder holding one skill folder is that addon, not the skill", "installed seedbox 1 by unknown: sprout" in msg, msg)
+
 
 def test_remove() -> None:
     print("== remove ==")

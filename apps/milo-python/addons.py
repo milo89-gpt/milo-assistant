@@ -190,7 +190,9 @@ def _root(base: Path) -> Path:
         if (here / ADDON_FILE).is_file() or (here / skills.SKILL_FILE).is_file():
             return here
         kids = [p for p in here.iterdir() if not p.name.startswith((".", "__MACOSX"))]
-        if len(kids) == 1 and kids[0].is_dir():
+        # Unwrap one folder, but not a skill folder: "seeds/plant/SKILL.md"
+        # is the addon "seeds" holding the skill "plant".
+        if len(kids) == 1 and kids[0].is_dir() and not (kids[0] / skills.SKILL_FILE).is_file():
             here = kids[0]
             continue
         return here
