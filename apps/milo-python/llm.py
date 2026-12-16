@@ -107,6 +107,12 @@ REASONING_HINTS = ("gpt-oss", "qwen3", "r1")
 # reply. chat_once_json takes its own `timeout` argument instead, because a
 # non-streaming call has to cover prefill + full generation.
 STREAM_TIMEOUT_S = 60
+# Read timeout for this machine's own llama-server. It sends no headers until
+# prefill is done, and on CPU that runs ~55 t/s: a cold ~2.2k-token prompt is
+# ~40 s, more with history, and a turn queued behind the warm-up waits for that
+# too. A loopback server that accepted the connection is working, not dead (a
+# dead one refuses at once), so give it room rather than failing at 60 s.
+LOCAL_READ_TIMEOUT_S = 180
 
 # --- Transient-failure retry ------------------------------------------------
 # A single spoken turn can fire four requests in a row (MAX_TOOL_CALLS tool
@@ -490,6 +496,8 @@ def _post_to(base_url: str, payload: dict, *, stream: bool, timeout: float,
     payload = {**payload, **_reasoning_params(base_url, reasoning)}
     if not _is_loopback(base_url):
         timeout = (CONNECT_TIMEOUT_S, timeout)
+    elif isinstance(timeout, (int, float)):
+        timeout = (CONNECT_TIMEOUT_S, max(timeout, LOCAL_READ_TIMEOUT_S))
     # Patience and the daily-cap check are measured on Groq only; Wiro keeps
     # today's path (no Retry-After behaviour measured there).
     groq = _is_remote(base_url) and not _is_wiro(base_url)

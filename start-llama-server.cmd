@@ -18,6 +18,10 @@ REM -np 1: Milo is one conversation. With the default multi-slot setup the
 REM slots share one KV pool, a ~6k-token prompt can't be restored while another
 REM slot holds cells, and every turn re-prefills from zero (~110 s, past the
 REM 60 s stream timeout). 16k ctx leaves room for tool results on top.
+REM -cpent 512 (with -b 512, since checkpoints land on batch edges): Qwen3.5 is
+REM hybrid/recurrent, so the cache can only be reused from a saved checkpoint.
+REM By default those exist only near the end of each prompt, so the clock line
+REM changing would re-prefill the whole history. ~50 MiB each, 32 max.
 set "CTX=16384"
 set "NGL=0"
 
@@ -61,6 +65,8 @@ echo.
     -m "%MODEL%" ^
     -c %CTX% ^
     -np 1 ^
+    -b 512 -ub 512 ^
+    -cpent 512 ^
     -ngl %NGL% ^
     --jinja ^
     --reasoning off ^
